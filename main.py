@@ -399,6 +399,17 @@ app = FastAPI(
 app.include_router(webapp_router)
 app.include_router(admin_router)
 
+
+@app.middleware("http")
+async def disable_miniapp_webview_cache(request: Any, call_next: Any):
+    response = await call_next(request)
+    if request.url.path.startswith("/app"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
 
 

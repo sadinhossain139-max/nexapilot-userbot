@@ -630,7 +630,7 @@
         </p>
         <div class="otp-single-wrap">
           <input
-            id="inp-otp"
+            id="otp-single-input"
             class="otp-single-input"
             type="text"
             inputmode="numeric"
@@ -643,7 +643,7 @@
         <button id="btn-verify-otp" class="btn btn-emerald btn-full" type="button">${I("check", 16)} Verify Code</button>
         <div class="otp-secondary-row">
           <button id="btn-otp-resend" class="btn btn-ghost btn-sm" type="button">${I("refresh", 13)} Resend</button>
-          <button id="btn-otp-back" class="btn btn-ghost btn-sm" type="button">Change Number</button>
+          <button id="btn-otp-back" class="btn btn-ghost btn-sm" type="button">Change Phone</button>
         </div>`;
     } else {
       body = `
@@ -689,7 +689,7 @@
         }
       });
     } else if (step === 2) {
-      const otpInput = $("inp-otp");
+      const otpInput = $("otp-single-input");
       const verifyBtn = $("btn-verify-otp");
       if (otpInput) otpInput.focus();
 
