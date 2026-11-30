@@ -365,31 +365,53 @@ html, body {
   margin-top: 5px;
 }
 
-/* 5-Box Direct OTP Input */
-.otp-grid {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 10px;
-  margin: 14px 0 16px;
+/* Single Compact Mobile-Friendly OTP Input */
+.otp-single-wrap {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  overflow-x: hidden;
+  margin: 10px 0 12px;
 }
 
-.otp-box {
-  height: 54px;
+.otp-single-input {
+  display: block;
+  width: 100%;
+  max-width: 220px;
+  height: 48px;
+  margin: 0 auto;
+  padding: 0 12px;
+  box-sizing: border-box;
   text-align: center;
   font-family: var(--font-mono);
   font-size: 22px;
   font-weight: 700;
+  letter-spacing: 0.45em;
+  text-indent: 0.45em;
   color: var(--text);
-  background: rgba(11, 15, 25, 0.85);
+  background: rgba(11, 15, 25, 0.88);
   border: 1.5px solid var(--border-strong);
   border-radius: var(--radius-md);
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.otp-box:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+.otp-single-input::placeholder {
+  color: var(--text-dim);
+  opacity: 0.55;
+}
+
+.otp-single-input:focus {
+  border-color: var(--emerald);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+}
+
+.otp-secondary-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 /* Progress Bar */

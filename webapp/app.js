@@ -625,15 +625,25 @@
         <button id="btn-send-otp" class="btn btn-emerald btn-full" type="button">${I("send", 16)} Send Telegram Login Code</button>`;
     } else if (step === 2) {
       body = `
-        <p style="margin:0 0 6px;font-size:13px;color:var(--text-muted);">
-          Enter the 5-digit code sent to <strong style="color:var(--text);">${esc(state.loginPhone)}</strong> via <strong>${esc(state.loginDelivery)}</strong>.
+        <p style="margin:0 0 4px;font-size:12.5px;color:var(--text-muted);text-align:center;">
+          Code sent to <strong style="color:var(--text);">${esc(state.loginPhone)}</strong> via <strong>${esc(state.loginDelivery)}</strong>
         </p>
-        <div class="otp-grid" id="otp-grid">
-          ${[0, 1, 2, 3, 4].map((i) => `<input class="otp-box" data-idx="${i}" type="text" inputmode="numeric" maxlength="1" autocomplete="one-time-code" />`).join("")}
+        <div class="otp-single-wrap">
+          <input
+            id="inp-otp"
+            class="otp-single-input"
+            type="text"
+            inputmode="numeric"
+            pattern="[0-9]*"
+            autocomplete="one-time-code"
+            maxlength="6"
+            placeholder="12345"
+          />
         </div>
-        <div class="btn-row">
-          <button id="btn-otp-back" class="btn btn-ghost" type="button">Change Phone</button>
-          <button id="btn-verify-otp" class="btn btn-emerald" type="button">${I("check", 16)} Verify Code</button>
+        <button id="btn-verify-otp" class="btn btn-emerald btn-full" type="button">${I("check", 16)} Verify Code</button>
+        <div class="otp-secondary-row">
+          <button id="btn-otp-resend" class="btn btn-ghost btn-sm" type="button">${I("refresh", 13)} Resend</button>
+          <button id="btn-otp-back" class="btn btn-ghost btn-sm" type="button">Change Number</button>
         </div>`;
     } else {
       body = `
@@ -679,39 +689,21 @@
         }
       });
     } else if (step === 2) {
-      const boxes = Array.from(document.querySelectorAll(".otp-box"));
-      if (boxes[0]) boxes[0].focus();
-      boxes.forEach((box, idx) => {
-        box.addEventListener("input", () => {
-          const v = box.value.replace(/\D/g, "");
-          box.value = v.slice(0, 1);
-          if (box.value && idx < boxes.length - 1) boxes[idx + 1].focus();
-        });
-        box.addEventListener("keydown", (ev) => {
-          if (ev.key === "Backspace" && !box.value && idx > 0) {
-            boxes[idx - 1].focus();
-          }
-        });
-        box.addEventListener("paste", (ev) => {
-          ev.preventDefault();
-          const digits = (ev.clipboardData.getData("text") || "").replace(/\D/g, "").slice(0, 5);
-          digits.split("").forEach((d, i) => {
-            if (boxes[i]) boxes[i].value = d;
-          });
-          if (boxes[Math.min(digits.length, 4)]) boxes[Math.min(digits.length, 4)].focus();
-        });
-      });
+      const otpInput = $("inp-otp");
+      const verifyBtn = $("btn-verify-otp");
+      if (otpInput) otpInput.focus();
 
-      $("btn-otp-back").addEventListener("click", () => {
-        state.loginStep = 1;
-        renderLoginWizard();
-      });
+      const sanitizeOtp = () => {
+        if (!otpInput) return;
+        const cleaned = otpInput.value.replace(/\D/g, "").slice(0, 6);
+        if (otpInput.value !== cleaned) otpInput.value = cleaned;
+      };
 
-      $("btn-verify-otp").addEventListener("click", async (e) => {
-        const code = boxes.map((b) => b.value.trim()).join("");
-        if (code.length < 4) return toast("Enter all OTP digits.", "error");
-        const btn = e.currentTarget;
-        btn.disabled = true;
+      const submitOtp = async () => {
+        sanitizeOtp();
+        const code = (otpInput ? otpInput.value : "").trim();
+        if (code.length < 4) return toast("Enter the OTP digits from Telegram.", "error");
+        verifyBtn.disabled = true;
         try {
           const res = await api("/account/verify-otp", { method: "POST", body: { code } });
           if (res["2fa_required"]) {
@@ -726,8 +718,50 @@
           }
         } catch (err) {
           toast(err.message, "error");
+          verifyBtn.disabled = false;
+        }
+      };
+
+      otpInput.addEventListener("input", sanitizeOtp);
+      otpInput.addEventListener("paste", (ev) => {
+        ev.preventDefault();
+        const digits = (ev.clipboardData.getData("text") || "").replace(/\D/g, "").slice(0, 6);
+        otpInput.value = digits;
+      });
+      otpInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          submitOtp();
+        }
+      });
+
+      verifyBtn.addEventListener("click", submitOtp);
+
+      $("btn-otp-resend").addEventListener("click", async (e) => {
+        if (!state.loginPhone) return;
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await api("/account/send-code", {
+            method: "POST",
+            body: { phone_number: state.loginPhone },
+          });
+          state.loginDelivery = res.delivery_type || state.loginDelivery;
+          toast("New OTP code sent to Telegram!", "success");
+          if (otpInput) {
+            otpInput.value = "";
+            otpInput.focus();
+          }
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
           btn.disabled = false;
         }
+      });
+
+      $("btn-otp-back").addEventListener("click", () => {
+        state.loginStep = 1;
+        renderLoginWizard();
       });
     } else {
       $("btn-2fa-back").addEventListener("click", () => {
