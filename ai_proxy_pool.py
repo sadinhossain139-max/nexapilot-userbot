@@ -229,6 +229,9 @@ class AIProxyPool:
                     last_error = f"{node.id} HTTP {resp.status_code}"
                     await self._mark_cooldown(node.id, last_error)
                     continue
+                if resp.status_code == 413:
+                    body_preview = resp.text[:240]
+                    raise AIProxyPoolError(f"Request too large for AI model (HTTP 413): {body_preview}")
                 if resp.status_code >= 400:
                     body_preview = resp.text[:240]
                     last_error = f"{node.id} HTTP {resp.status_code}: {body_preview}"

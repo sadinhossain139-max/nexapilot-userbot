@@ -957,10 +957,129 @@ OWNER_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+def _compact_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """Produce a token-efficient copy of an OpenAI tool schema while keeping names, types, enums, and required intact."""
+    fn = tool.get("function") or {}
+    params = fn.get("parameters") or {"type": "object", "properties": {}}
+    compact_props: dict[str, Any] = {}
+    for pname, pspec in (params.get("properties") or {}).items():
+        if not isinstance(pspec, dict):
+            continue
+        slim: dict[str, Any] = {"type": pspec.get("type", "string")}
+        if "enum" in pspec:
+            slim["enum"] = pspec["enum"]
+        if "items" in pspec:
+            slim["items"] = pspec["items"]
+        compact_props[pname] = slim
+    compact_params: dict[str, Any] = {"type": "object", "properties": compact_props}
+    if params.get("required"):
+        compact_params["required"] = list(params["required"])
+    desc = str(fn.get("description") or "").strip()
+    if len(desc) > 105:
+        desc = desc[:102].rstrip() + "..."
+    return {
+        "type": "function",
+        "function": {
+            "name": fn.get("name"),
+            "description": desc,
+            "parameters": compact_params,
+        },
+    }
+
+
+COMPACT_OWNER_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {
+    t["function"]["name"]: _compact_tool_schema(t) for t in OWNER_TOOLS
+}
+
 # Safe read-only tools for Free / Expired Helper & Demo Chat Mode
 HELPER_MODE_TOOLS: list[dict[str, Any]] = [
-    t for t in OWNER_TOOLS if t["function"]["name"] in DEMO_HELPER_TOOLS
+    COMPACT_OWNER_TOOLS_BY_NAME[name]
+    for name in sorted(DEMO_HELPER_TOOLS)
+    if name in COMPACT_OWNER_TOOLS_BY_NAME
 ]
+
+# Dynamic tool groups so each turn only sends ~10-18 compact tools (prevents Groq 8000 TPM HTTP 413)
+_CORE_OWNER_TOOL_NAMES: tuple[str, ...] = (
+    "update_my_agent_setting",
+    "list_dialogs",
+    "search_dialogs",
+    "read_chat_messages",
+    "send_private_message",
+    "send_group_message",
+    "get_dashboard_and_health",
+)
+
+_TOOL_INTENT_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # Bot testing & buttons
+    (
+        ("bot", "button", "click", "start", "/start", "menu", "test", "inline", "reply", "বট", "বাটন", "ক্লিক"),
+        ("start_or_message_bot", "click_inline_button", "click_reply_button", "get_chat_info"),
+    ),
+    # Vision, photos, media, URL download, forwarding to owner
+    (
+        ("photo", "image", "pic", "picture", "screenshot", "captcha", "code", "ocr", "vision", "see", "look", "forward", "deliver", "send me", "download", "http://", "https://", "url", "link", "file", "video", "document", "media", "ছবি", "ফটো", "ভিডিও", "ফাইল", "পাঠাও", "দেখো", "ফরোয়ার্ড"),
+        ("inspect_chat_image", "inspect_local_image", "deliver_message_to_owner", "download_file_from_url", "send_media_message", "update_profile_photo", "copy_or_forward_message"),
+    ),
+    # Profile editing
+    (
+        ("profile", "bio", "username", "dp", "avatar", "first name", "last name", "my name", "প্রোফাইল", "নাম", "বায়ো", "ইউজারনেম"),
+        ("get_my_profile", "update_profile", "update_username", "update_profile_photo", "delete_profile_photo"),
+    ),
+    # Auto Post / Messages / Campaigns / Schedules / Auto-Replies
+    (
+        ("post", "group", "campaign", "template", "message", "schedule", "auto", "reply", "buy", "sell", "pause", "stop", "resume", "channel", "পোস্ট", "গ্রুপ", "মেসেজ", "বাই", "সেল", "চ্যানেল", "শিডিউল"),
+        ("list_templates", "create_template", "delete_template", "list_campaigns", "create_campaign", "control_campaign", "toggle_auto_replies", "list_schedules", "create_schedule", "schedule_message", "post_channel_message"),
+    ),
+    # Billing / Plans / Referrals
+    (
+        ("plan", "price", "pay", "payment", "bkash", "nagad", "rocket", "usdt", "trx", "upgrade", "refer", "referral", "trial", "প্ল্যান", "দাম", "টাকা", "বিকাশ", "নগদ", "রেফার"),
+        ("get_plans_and_payment_methods", "submit_payment_request", "get_referral_status"),
+    ),
+    # Join / Leave / Chat management / React / Voice / Saved messages
+    (
+        ("join", "leave", "t.me/", "invite", "pin", "unpin", "edit", "delete", "block", "unblock", "archive", "read", "search", "user info", "saved", "react", "emoji", "voice", "tts", "typing", "জয়েন", "লিভ", "পিন", "ডিলিট", "ব্লক", "ভয়েস"),
+        ("join_chat", "leave_chat", "get_chat_info", "get_user_info", "edit_sent_message", "delete_messages", "pin_or_unpin_message", "mark_chat_read", "search_chat_messages", "block_or_unblock_user", "archive_or_unarchive_chat", "get_or_export_invite_link", "get_saved_messages", "react_to_message", "send_voice_message", "send_chat_action"),
+    ),
+)
+
+
+def _select_tools_for_turn(
+    user_text: str,
+    recent_context: str = "",
+    *,
+    has_attachment: bool = False,
+    max_tools: int = 18,
+) -> list[dict[str, Any]]:
+    """Select compact, intent-relevant Owner tools so token usage stays well below 8,000 TPM."""
+    haystack = f"{user_text}\n{recent_context}".lower()
+    chosen: list[str] = list(_CORE_OWNER_TOOL_NAMES)
+    seen: set[str] = set(chosen)
+
+    def _add(name: str) -> None:
+        if name in COMPACT_OWNER_TOOLS_BY_NAME and name not in seen and len(chosen) < max_tools:
+            seen.add(name)
+            chosen.append(name)
+
+    if has_attachment:
+        for n in ("update_profile_photo", "inspect_local_image", "send_media_message"):
+            _add(n)
+
+    for keywords, tool_names in _TOOL_INTENT_GROUPS:
+        if any(kw in haystack for kw in keywords):
+            for n in tool_names:
+                _add(n)
+                if len(chosen) >= max_tools:
+                    break
+        if len(chosen) >= max_tools:
+            break
+
+    # If user sent a generic/short message with no specific keyword match, add common helpers
+    if len(chosen) <= len(_CORE_OWNER_TOOL_NAMES) + 1:
+        for n in ("list_templates", "list_campaigns", "create_campaign", "start_or_message_bot", "deliver_message_to_owner", "get_plans_and_payment_methods"):
+            _add(n)
+
+    return [COMPACT_OWNER_TOOLS_BY_NAME[n] for n in chosen if n in COMPACT_OWNER_TOOLS_BY_NAME]
+
 
 # Backwards-compatible alias
 AGENT_TOOLS = OWNER_TOOLS
@@ -3054,11 +3173,18 @@ class NexaAgentEngine:
         is_helper_demo: bool = False,
     ) -> tuple[str, list[dict[str, Any]]]:
         identity = await self._get_account_identity(owner_user_id)
-        history = (
+        raw_history = (
             await self.cache.get_agent_memory(owner_user_id, chat_key)
             if self.cache is not None
             else []
         )
+        # Keep only the last 6 history messages, truncated to prevent TPM overflow
+        history: list[dict[str, Any]] = []
+        for h in raw_history[-6:]:
+            role = h.get("role")
+            if role in ("user", "assistant"):
+                history.append({"role": role, "content": str(h.get("content") or "")[:500]})
+
         system_msg = {
             "role": "system",
             "content": self._build_system_prompt(
@@ -3070,6 +3196,11 @@ class NexaAgentEngine:
         final_reply = ""
 
         for _ in range(max_iterations):
+            # Pre-flight token-budget guard (~14,000 chars keeps total request well below 8,000 TPM)
+            while len(messages) > 3 and sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages) > 14000:
+                # Drop oldest history message right after system_msg
+                messages.pop(1)
+
             resp = await self.proxy_pool.chat_completion(
                 messages=messages,
                 tools=tools if tools else None,
@@ -3119,11 +3250,14 @@ class NexaAgentEngine:
                         "summary": result.get("message", ""),
                     }
                 )
+                tool_json = json.dumps(result, ensure_ascii=False, default=str)
+                if len(tool_json) > 2200:
+                    tool_json = tool_json[:2180] + "... (truncated)"
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc_id,
-                        "content": json.dumps(result, ensure_ascii=False, default=str),
+                        "content": tool_json,
                     }
                 )
         else:
@@ -3134,8 +3268,8 @@ class NexaAgentEngine:
                 owner_user_id,
                 chat_key,
                 [
-                    {"role": "user", "content": user_text[:1200]},
-                    {"role": "assistant", "content": final_reply[:1600]},
+                    {"role": "user", "content": user_text[:800]},
+                    {"role": "assistant", "content": final_reply[:1000]},
                 ],
             )
         return final_reply, tool_events
@@ -3198,15 +3332,30 @@ class NexaAgentEngine:
                     f"send_media_message(target=..., media_source='{attached_photo_path}') depending on what the owner asked."
                 )
 
+        recent_ctx = ""
+        if not is_helper_demo and self.cache is not None:
+            mem = await self.cache.get_agent_memory(owner_user_id, chat_key)
+            recent_ctx = " ".join(str(m.get("content") or "")[:200] for m in mem[-2:])
+
+        selected_tools = (
+            HELPER_MODE_TOOLS
+            if is_helper_demo
+            else _select_tools_for_turn(
+                user_message,
+                recent_ctx,
+                has_attachment=bool(attached_photo_path),
+            )
+        )
+
         try:
             reply, tool_events = await self._run_loop(
                 owner_user_id=owner_user_id,
                 cfg=cfg,
-                user_text=user_message.strip()[:2500],
+                user_text=user_message.strip()[:2000],
                 trigger_source=trigger_source,
                 chat_key=chat_key,
                 mode="helper_demo" if is_helper_demo else "task_console",
-                tools=HELPER_MODE_TOOLS if is_helper_demo else OWNER_TOOLS,
+                tools=selected_tools,
                 max_iterations=5 if is_helper_demo else OWNER_MAX_TOOL_ITERATIONS,
                 extra_context="\n".join(extra_parts),
                 is_helper_demo=is_helper_demo,
