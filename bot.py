@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import re
+import tempfile
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 # Ensure an event loop exists before importing ftmgram / kurigram on Python 3.14+
@@ -161,7 +164,7 @@ class NexaPilotBot:
             BotMessageHandler(
                 _on_text,
                 bot_filters.private
-                & (bot_filters.text | bot_filters.photo)
+                & (bot_filters.text | bot_filters.photo | bot_filters.document)
                 & ~bot_filters.command(["start", "menu", "help"]),
             ),
             group=1,
@@ -2200,7 +2203,7 @@ class NexaPilotBot:
             if flow == "pay_proof":
                 await self._step_pay_proof(owner_id, chat_id, message, state)
                 return
-            if flow == "agent_chat" and (message.text or message.photo):
+            if flow == "agent_chat" and (message.text or message.photo or message.document):
                 await self._step_agent_chat(owner_id, chat_id, message)
                 return
             if not message.text:
@@ -3447,22 +3450,60 @@ class NexaPilotBot:
         )
         await self.edit_ui(cq, r, kb)
 
-    async def _step_agent_chat(self, owner_id: int, chat_id: int, message: Message) -> None:
+    @staticmethod
+    def _clean_agent_markdown(raw: str) -> str:
+        """Strip raw markdown tokens (**, __, ```, `) so ParseMode.DISABLED send_ui renders cleanly without breaking UTF-16 emoji offsets."""
+        if not raw:
+            return ""
+        s = raw.replace("\r\n", "\n")
+        # Convert fenced code blocks ```lang\n...\n``` into clean text blocks
+        s = re.sub(r"```[a-zA-Z0-9_-]*\n?", "", s)
+        s = s.replace("```", "")
+        # Remove bold/italic wrappers while keeping inner text intact
+        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
+        s = re.sub(r"__(.+?)__", r"\1", s, flags=re.DOTALL)
+        # Remove inline single-backtick wrappers
+        s = re.sub(r"`([^`\n]+)`", r"\1", s)
+        # Clean markdown headings like "### Title"
+        s = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", s)
+        return s.strip()
+
+    async def _step_agent_chat(self, owner_id: int, chat_id: int, message: BotMessage) -> None:
         if self.agent_engine is None:
             return
         text = (message.text or message.caption or "").strip()
         temp_photo_path: str | None = None
         try:
+            media_msg: BotMessage | None = None
+            ext = ".jpg"
             if getattr(message, "photo", None):
-                import tempfile
+                media_msg = message
+                ext = ".jpg"
+            elif getattr(message, "document", None):
+                media_msg = message
+                doc_name = getattr(message.document, "file_name", None) or ""
+                suffix = Path(doc_name).suffix.lower() if doc_name else ""
+                ext = suffix if suffix and len(suffix) <= 8 else ".bin"
+            elif getattr(message, "reply_to_message", None):
+                rep = message.reply_to_message
+                if getattr(rep, "photo", None):
+                    media_msg = rep
+                    ext = ".jpg"
+                elif getattr(rep, "document", None):
+                    media_msg = rep
+                    doc_name = getattr(rep.document, "file_name", None) or ""
+                    suffix = Path(doc_name).suffix.lower() if doc_name else ""
+                    ext = suffix if suffix and len(suffix) <= 8 else ".bin"
 
-                tmp_dir = tempfile.gettempdir()
-                dl_path = os.path.join(tmp_dir, f"np_agent_photo_{owner_id}_{message.id}.jpg")
-                downloaded = await self.client.download_media(message, file_name=dl_path)
+            if media_msg is not None:
+                media_dir = Path(tempfile.gettempdir()) / "nexapilot_media"
+                media_dir.mkdir(parents=True, exist_ok=True)
+                dl_path = str(media_dir / f"np_agent_{owner_id}_{media_msg.id}_{uuid.uuid4().hex[:6]}{ext}")
+                downloaded = await self.client.download_media(media_msg, file_name=dl_path)
                 if downloaded and os.path.isfile(str(downloaded)):
                     temp_photo_path = str(downloaded)
                 if not text:
-                    text = "I attached a photo. Set this as my profile photo if appropriate or ask me what to do."
+                    text = "I attached a photo/file. Inspect it, set it as my profile photo if appropriate, or ask me what to do."
 
             res = await self.agent_engine.run_agent_chat(
                 owner_id,
@@ -3480,9 +3521,10 @@ class NexaPilotBot:
 
         # Keep agent chat FSM alive until user taps Exit
         await self.cache.set_fsm(owner_id, {"flow": "agent_chat"}, ttl=1800)
+        reply_clean = self._clean_agent_markdown(res.get("reply") or "Done.")
         r = RichText()
         r.line("AI Agent Reply", icon="ai_agent")
-        r.line(res.get("reply") or "Done.")
+        r.line(reply_clean or "Done.")
         events = res.get("tool_events") or []
         if events:
             r.line("")

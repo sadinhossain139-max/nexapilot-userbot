@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
 import json
 import logging
+import mimetypes
 import os
 import re
+import tempfile
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from pyrogram.enums import ChatType, MessageEntityType, ParseMode
+import httpx
+from pyrogram.enums import ChatAction, ChatType, MessageEntityType, ParseMode
 from pyrogram.errors import (
     ChannelPrivate,
     ChatWriteForbidden,
@@ -24,6 +31,11 @@ from pyrogram.errors import (
     UsernameNotModified,
     UsernameOccupied,
 )
+
+try:
+    from pyrogram.errors import ChatForwardsRestricted, PeerFlood, UserPrivacyRestricted
+except Exception:  # pragma: no cover - fallback for older forks
+    PeerFlood = ChatForwardsRestricted = UserPrivacyRestricted = ()  # type: ignore[assignment]
 
 from ai_proxy_pool import AIProxyPool, AIProxyPoolError
 from config import (
@@ -39,6 +51,9 @@ logger = logging.getLogger("nexapilot.agent_engine")
 OWNER_MAX_TOOL_ITERATIONS = 15
 EXTERNAL_MAX_TOOL_ITERATIONS = 3
 MAX_PROMPT_CHARS = 3000
+MAX_VISION_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_DELIVERY_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_URL_DOWNLOAD_BYTES = 15 * 1024 * 1024
 
 URL_OR_USERNAME_RE = re.compile(
     r"(?:https?://(?:t\.me|telegram\.me)/[^\s<>\"')]+|@[A-Za-z][A-Za-z0-9_]{3,31})"
@@ -476,13 +491,13 @@ OWNER_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "update_profile_photo",
-            "description": "Set a new Telegram profile photo using a local temp photo_path attached by the owner. Requires perm_manage_account.",
+            "description": "Set a new Telegram profile photo using EITHER a local temp file path (photo_path / photo_source) OR a direct http(s):// image URL. Requires perm_manage_account.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "photo_path": {"type": "string", "description": "Local file path of the uploaded photo."},
+                    "photo_source": {"type": "string", "description": "Local file path OR http(s):// image URL."},
+                    "photo_path": {"type": "string", "description": "Alias for photo_source (local file path or URL)."},
                 },
-                "required": ["photo_path"],
             },
         },
     },
@@ -492,6 +507,266 @@ OWNER_TOOLS: list[dict[str, Any]] = [
             "name": "delete_profile_photo",
             "description": "Remove the current main profile photo from the connected Telegram account. Requires perm_manage_account.",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    # --- Vision ("Eyes") Tools (Owner Mode — requires perm_manage_account) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_chat_image",
+            "description": "Download an image/photo/sticker from a Telegram chat message in-memory and analyze it with Vision AI to read text, numbers, codes, screenshots, receipts, or visual details. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Chat ID or @username containing the image message."},
+                    "message_id": {"type": "integer", "description": "ID of the message containing the photo/image."},
+                    "instruction": {
+                        "type": "string",
+                        "description": "What to read or extract from the image (default: describe clearly and extract all exact text, numbers, codes, or details).",
+                    },
+                },
+                "required": ["target", "message_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_local_image",
+            "description": "Analyze a local image file (uploaded by the owner to bot chat or downloaded from a URL) using Vision AI. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Local path of the image file."},
+                    "instruction": {"type": "string", "description": "What to extract or describe from the image."},
+                },
+                "required": ["file_path"],
+            },
+        },
+    },
+    # --- Cross-Client Media Delivery & Forwarding Bridge (Owner Mode) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "deliver_message_to_owner",
+            "description": "Deliver a photo, file, video, voice, or text message from ANY chat/bot directly to the owner's NexaPilot Bot chat (default method='auto'/'bot_chat') OR forward directly via userbot ('forward_direct' with automatic bot-chat fallback if spam/privacy restricted). Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_chat": {"type": "string", "description": "Source chat ID or @username."},
+                    "message_id": {"type": "integer", "description": "Message ID to deliver to the owner."},
+                    "note": {"type": "string", "description": "Optional note/context to include with the delivered media."},
+                    "method": {
+                        "type": "string",
+                        "enum": ["auto", "bot_chat", "forward_direct"],
+                        "description": "Delivery method: 'auto' or 'bot_chat' (default, sends directly into NexaPilot Bot chat), or 'forward_direct' (tries userbot forward with automatic bot_chat fallback).",
+                    },
+                },
+                "required": ["source_chat", "message_id"],
+            },
+        },
+    },
+    # --- Safe URL Media Downloader (Owner Mode) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "download_file_from_url",
+            "description": "Safely download a public http(s):// image or file to a temporary local path (SSRF-protected, max 15 MB) so you can inspect it, set it as a profile photo, or send it to a chat. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public http:// or https:// URL to download."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    # --- Expanded Owner Account Control Tools (Owner Mode ONLY) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "send_media_message",
+            "description": "Send a photo, document, video, or audio from a local file path OR http(s):// URL to a permitted DM, bot, group, or channel.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Destination chat ID or @username."},
+                    "media_source": {"type": "string", "description": "Local temp file path OR public http(s):// URL."},
+                    "media_type": {"type": "string", "enum": ["photo", "document", "video", "audio"], "description": "Media type (default 'photo')."},
+                    "caption": {"type": "string", "description": "Optional caption text."},
+                },
+                "required": ["target", "media_source"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_sent_message",
+            "description": "Edit the text of a message previously sent by the connected account. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chat_id": {"type": "string", "description": "Chat ID or @username."},
+                    "message_id": {"type": "integer", "description": "ID of the message to edit."},
+                    "new_text": {"type": "string", "description": "Updated message text."},
+                },
+                "required": ["chat_id", "message_id", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pin_or_unpin_message",
+            "description": "Pin or unpin a message in a chat, group, or channel. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chat_id": {"type": "string", "description": "Chat ID or @username."},
+                    "message_id": {"type": "integer", "description": "Message ID to pin or unpin."},
+                    "action": {"type": "string", "enum": ["pin", "unpin"], "description": "pin or unpin (default 'pin')."},
+                    "disable_notification": {"type": "boolean", "description": "Silent pin (default true)."},
+                },
+                "required": ["chat_id", "message_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mark_chat_read",
+            "description": "Mark all unread messages in a chat as read. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Chat ID or @username."},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_chat_messages",
+            "description": "Search inside a specific chat, group, or channel for messages matching a query string. Returns serialized messages with IDs and media metadata.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Chat ID or @username."},
+                    "query": {"type": "string", "description": "Search keyword or phrase."},
+                    "limit": {"type": "integer", "description": "Max results (1-20, default 10)."},
+                },
+                "required": ["target", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_user_info",
+            "description": "Fetch detailed profile info on any Telegram user or bot (id, first_name, last_name, username, bio, is_bot, is_premium, status).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "User ID or @username."},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "block_or_unblock_user",
+            "description": "Block or unblock a Telegram user. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "User ID or @username."},
+                    "action": {"type": "string", "enum": ["block", "unblock"], "description": "block or unblock (default 'block')."},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "archive_or_unarchive_chat",
+            "description": "Move a chat to or from Telegram's Archived Chats folder. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Chat ID or @username."},
+                    "action": {"type": "string", "enum": ["archive", "unarchive"], "description": "archive or unarchive (default 'archive')."},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_or_export_invite_link",
+            "description": "Get or export an invite link for a group or channel where the connected account has invite rights. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chat_id": {"type": "string", "description": "Group/channel chat ID or @username."},
+                },
+                "required": ["chat_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "copy_or_forward_message",
+            "description": "Copy (without forward header when hide_sender=true) or forward a message from one chat to another (enforces target chat send permission).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "from_chat": {"type": "string", "description": "Source chat ID or @username."},
+                    "message_id": {"type": "integer", "description": "Message ID to copy or forward."},
+                    "to_chat": {"type": "string", "description": "Destination chat ID or @username."},
+                    "hide_sender": {"type": "boolean", "description": "If true, uses copy_message to hide original sender (default false)."},
+                },
+                "required": ["from_chat", "message_id", "to_chat"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_saved_messages",
+            "description": "Read the latest messages from the connected account's Saved Messages ('me'). Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Number of recent messages (1-20, default 10)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_chat_action",
+            "description": "Send a live chat action indicator (typing, upload_photo, record_audio, upload_document) in a chat. Requires perm_manage_account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Chat ID or @username."},
+                    "action": {
+                        "type": "string",
+                        "enum": ["typing", "upload_photo", "record_audio", "upload_document", "cancel"],
+                        "description": "Chat action (default 'typing').",
+                    },
+                },
+                "required": ["target"],
+            },
         },
     },
     # --- NexaPilot Server Control (perm_control_server) ---
@@ -800,15 +1075,163 @@ def _serialize_message_with_buttons(msg: Any) -> dict[str, Any]:
                     reply_buttons.append({"row": r_idx, "col": c_idx, "text": label})
 
     dt = getattr(msg, "date", None)
+    media_meta = _extract_media_meta(msg)
     return {
         "message_id": getattr(msg, "id", None),
         "sender": sender,
         "text": text[:2000],
         "date": dt.isoformat() if hasattr(dt, "isoformat") else str(dt or ""),
+        "has_media": media_meta["has_media"],
+        "media_type": media_meta["media_type"],
+        "file_name": media_meta["file_name"],
+        "mime_type": media_meta["mime_type"],
         "links_and_usernames": links[:25],
         "inline_buttons": inline_buttons,
         "reply_keyboard_buttons": reply_buttons,
     }
+
+
+def _extract_media_meta(msg: Any) -> dict[str, Any]:
+    """Extract normalized media metadata from a Kurigram Message."""
+    for kind in ("photo", "document", "video", "voice", "audio", "sticker", "animation"):
+        obj = getattr(msg, kind, None)
+        if obj is not None:
+            file_name = getattr(obj, "file_name", None)
+            mime_type = getattr(obj, "mime_type", None)
+            if kind == "photo" and not mime_type:
+                mime_type = "image/jpeg"
+            return {
+                "has_media": True,
+                "media_type": kind,
+                "file_name": str(file_name) if file_name else None,
+                "mime_type": str(mime_type) if mime_type else None,
+            }
+    return {
+        "has_media": False,
+        "media_type": None,
+        "file_name": None,
+        "mime_type": None,
+    }
+
+
+async def _validate_public_http_url(url: str) -> str:
+    """Strict SSRF guard: allow ONLY public http(s):// URLs, blocking loopback/private/link-local hosts."""
+    raw = str(url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are allowed.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("URL is missing a valid hostname.")
+    if host in ("localhost", "localhost.localdomain", "0.0.0.0") or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError("Local or internal hostnames are blocked for security.")
+
+    # Direct IP literal check
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError("Private or reserved IP addresses are blocked.")
+        return raw
+    except ValueError as ip_exc:
+        if "blocked" in str(ip_exc):
+            raise
+
+    # DNS resolution check (blocks DNS rebinding to LAN/loopback/metadata IPs)
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except Exception as exc:
+        raise ValueError(f"Could not resolve hostname '{host}': {exc}") from exc
+
+    if not infos:
+        raise ValueError(f"Hostname '{host}' did not resolve to any IP.")
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError("Resolved IP is private or restricted.")
+    return raw
+
+
+async def _download_file_from_url_safe(
+    url: str, *, max_bytes: int = MAX_URL_DOWNLOAD_BYTES, timeout_seconds: float = 20.0
+) -> tuple[str, str, int]:
+    """
+    Safely download a public http(s):// file to a unique temp path with SSRF checks on every redirect hop.
+    Returns (local_file_path, mime_type, size_bytes).
+    """
+    current_url = await _validate_public_http_url(url)
+    media_dir = Path(tempfile.gettempdir()) / "nexapilot_media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_seconds, connect=8.0),
+        follow_redirects=False,
+        headers={"User-Agent": "NexaPilot/2.0"},
+    ) as client:
+        for _hop in range(4):
+            async with client.stream("GET", current_url) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        raise ValueError("Redirect missing Location header.")
+                    next_url = str(resp.url.join(loc))
+                    current_url = await _validate_public_http_url(next_url)
+                    continue
+                if resp.status_code >= 400:
+                    raise ValueError(f"Download failed with HTTP {resp.status_code}.")
+
+                clen = resp.headers.get("content-length")
+                if clen and clen.isdigit() and int(clen) > max_bytes:
+                    raise ValueError(f"File exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).")
+
+                content_type = (resp.headers.get("content-type") or "application/octet-stream").split(";")[0].strip().lower()
+                ext = mimetypes.guess_extension(content_type) or Path(urlparse(current_url).path).suffix.lower() or ".bin"
+                if ext == ".jpe":
+                    ext = ".jpg"
+                if len(ext) > 8 or not ext.startswith("."):
+                    ext = ".bin"
+
+                out_path = str(media_dir / f"np_url_{uuid.uuid4().hex[:10]}{ext}")
+                total = 0
+                try:
+                    with open(out_path, "wb") as fh:
+                        async for chunk in resp.aiter_bytes(65536):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError(f"Download exceeded {max_bytes // (1024 * 1024)} MB limit.")
+                            fh.write(chunk)
+                except Exception:
+                    if os.path.isfile(out_path):
+                        try:
+                            os.remove(out_path)
+                        except Exception:
+                            pass
+                    raise
+                if total == 0:
+                    if os.path.isfile(out_path):
+                        os.remove(out_path)
+                    raise ValueError("Downloaded file was empty.")
+                return out_path, content_type, total
+
+    raise ValueError("Too many redirects while downloading URL.")
 
 
 class NexaAgentEngine:
@@ -1028,6 +1451,20 @@ class NexaAgentEngine:
                     "  Step 1: Call list_dialogs(chat_type='group') or search_dialogs(...) to find matching groups (e.g. filtering for 'buy', 'sell', or listing all joined groups).",
                     "  Step 2: Present the found groups cleanly numbered (1. Group A, 2. Group B, 3. Group C...) and ask: 'কোন গ্রুপগুলোতে পাঠাবো? নাম্বার বলুন (যেমন 1, 2, 3) অথবা সবগুলোতে বলুন।' (or English equivalent if chatting in English).",
                     "  Step 3: Once the owner picks the groups, NEVER force them to specify technical delays or repeat minutes unless they want to. Automatically apply smart safe defaults (30s delay between groups, 15 min repeat cycle) via create_campaign (passing target_group_ids or target_mode='all_groups' and auto_start=True) or send_group_message, and briefly mention the smart defaults used in your confirmation.",
+                    "",
+                    "AUTONOMOUS PLANNING DISCIPLINE (Observe -> Plan -> Act -> Verify -> Fallback):",
+                    "- Break multi-step requests into sequential tool calls without giving up early.",
+                    "- After every action (joining, clicking a button, sending a reply, editing profile), inspect the returned state to verify success before moving to the next step.",
+                    "- NEVER claim 'I cannot do this' if a relevant tool exists (Vision, URL download, media delivery, button click, profile/account tools, etc.).",
+                    "- Never waste attempts blindly: if a verification or code submission fails once, stop retrying blindly and escalate cleanly to the owner.",
+                    "- Write clean plain text in your replies without raw markdown asterisks (**) or triple backticks.",
+                    "",
+                    "MANDATORY VISION-THEN-FALLBACK PROTOCOL:",
+                    "- Whenever a message has has_media=true (photo/image/screenshot/code) and you need to read its contents:",
+                    "  1. Step 1 (Try Vision First): Automatically call inspect_chat_image(target, message_id, instruction=...) to read the image yourself.",
+                    "  2. Step 2 (Verify & Act): If Vision gives a clear, confident reading, try it once and check the resulting response.",
+                    "  3. Step 3 (Smart Backup to Owner): If Vision fails, says the image is unreadable/unclear, OR the submitted answer is rejected (e.g. wrong code / error), IMMEDIATELY call deliver_message_to_owner(source_chat, message_id, note=...) so the actual photo lands right inside the owner's NexaPilot Bot chat, and politely ask the owner to check the image and reply!",
+                    "  4. Whenever the owner explicitly asks to forward/send a photo, file, or message to them, ALWAYS call deliver_message_to_owner immediately instead of only copying text.",
                 ]
             )
 
@@ -1765,11 +2202,26 @@ class NexaAgentEngine:
             if not cfg.get("perm_manage_account"):
                 return self._deny("perm_manage_account")
             _, client = await self._get_owner_client(owner_user_id)
-            path = str(args.get("photo_path") or "").strip()
-            if not path or not os.path.isfile(path):
-                return {"ok": False, "error": "PHOTO_NOT_FOUND", "message": "Attached photo file not found."}
-            await client.set_profile_photo(photo=path)
-            return {"ok": True, "message": "Profile photo updated successfully!"}
+            raw_src = str(args.get("photo_source") or args.get("photo_path") or "").strip()
+            if not raw_src:
+                return {"ok": False, "error": "NO_PHOTO_SOURCE", "message": "Provide a local photo_path or an http(s):// image URL."}
+            dl_temp: str | None = None
+            try:
+                if raw_src.lower().startswith(("http://", "https://")):
+                    dl_temp, _, _ = await _download_file_from_url_safe(raw_src)
+                    use_path = dl_temp
+                else:
+                    use_path = raw_src
+                    if not os.path.isfile(use_path):
+                        return {"ok": False, "error": "PHOTO_NOT_FOUND", "message": "Attached photo file not found."}
+                await client.set_profile_photo(photo=use_path)
+                return {"ok": True, "message": "Profile photo updated successfully!"}
+            finally:
+                if dl_temp and os.path.isfile(dl_temp):
+                    try:
+                        os.remove(dl_temp)
+                    except Exception:
+                        pass
 
         if tool_name == "delete_profile_photo":
             if not cfg.get("perm_manage_account"):
@@ -1783,6 +2235,394 @@ class NexaAgentEngine:
                 return {"ok": False, "error": "NO_PHOTO", "message": "Account has no profile photo to delete."}
             await client.delete_profile_photos(photo_id)
             return {"ok": True, "message": "Current main profile photo deleted."}
+
+        # ----- Vision ("Eyes") Tools (Owner Mode — requires perm_manage_account) -----
+        if tool_name == "inspect_chat_image":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            msg_id = int(args["message_id"])
+            instruction = str(
+                args.get("instruction")
+                or "Describe everything clearly and extract any exact text, numbers, codes, or details visible in this image."
+            ).strip()
+            msg = await client.get_messages(target, msg_id)
+            if not msg:
+                return {"ok": False, "error": "MESSAGE_NOT_FOUND", "message": f"Message {msg_id} not found in {target}."}
+            meta = _extract_media_meta(msg)
+            if not meta["has_media"] or meta["media_type"] not in ("photo", "document", "sticker"):
+                return {"ok": False, "error": "NO_IMAGE_MEDIA", "message": f"Message {msg_id} does not contain an image/photo."}
+            if meta["media_type"] == "document":
+                mtype = (meta.get("mime_type") or "").lower()
+                if mtype and not mtype.startswith("image/"):
+                    return {"ok": False, "error": "NOT_AN_IMAGE", "message": f"Document in message {msg_id} is not an image ({mtype})."}
+            buf = await client.download_media(msg, in_memory=True)
+            if buf is None:
+                return {"ok": False, "error": "DOWNLOAD_FAILED", "message": "Failed to download image from Telegram."}
+            img_bytes = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+            if not img_bytes:
+                return {"ok": False, "error": "EMPTY_IMAGE", "message": "Downloaded image was empty."}
+            if len(img_bytes) > MAX_VISION_IMAGE_BYTES:
+                return {"ok": False, "error": "IMAGE_TOO_LARGE", "message": "Image exceeds 8 MB Vision limit."}
+            mime = meta.get("mime_type") or "image/jpeg"
+            analysis = await self.proxy_pool.analyze_image_bytes(img_bytes, prompt=instruction, mime_type=mime)
+            return {
+                "ok": True,
+                "message_id": msg_id,
+                "media_type": meta["media_type"],
+                "analysis": analysis,
+                "message": f"Analyzed image in message {msg_id}.",
+            }
+
+        if tool_name == "inspect_local_image":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            file_path = str(args.get("file_path") or "").strip()
+            instruction = str(
+                args.get("instruction")
+                or "Describe everything clearly and extract any exact text, numbers, codes, or details visible in this image."
+            ).strip()
+            if not file_path or not os.path.isfile(file_path):
+                return {"ok": False, "error": "FILE_NOT_FOUND", "message": "Local image file not found."}
+            fsize = os.path.getsize(file_path)
+            if fsize <= 0 or fsize > MAX_VISION_IMAGE_BYTES:
+                return {"ok": False, "error": "INVALID_SIZE", "message": "Image must be non-empty and under 8 MB."}
+            with open(file_path, "rb") as fh:
+                img_bytes = fh.read()
+            mime = mimetypes.guess_type(file_path)[0] or "image/jpeg"
+            analysis = await self.proxy_pool.analyze_image_bytes(img_bytes, prompt=instruction, mime_type=mime)
+            return {
+                "ok": True,
+                "file_path": file_path,
+                "analysis": analysis,
+                "message": "Analyzed local image with Vision AI.",
+            }
+
+        # ----- Cross-Client Media Delivery & Forwarding Bridge -----
+        if tool_name == "deliver_message_to_owner":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            raw_source = str(args.get("source_chat") or "").strip()
+            source_chat = _parse_chat_target(raw_source)
+            msg_id = int(args["message_id"])
+            note = str(args.get("note") or "").strip()
+            method = str(args.get("method") or "auto").strip().lower()
+            fallback_reason: str | None = None
+
+            if method == "forward_direct":
+                try:
+                    await client.forward_messages(
+                        chat_id=owner_user_id,
+                        from_chat_id=source_chat,
+                        message_ids=msg_id,
+                    )
+                    return {
+                        "ok": True,
+                        "method_used": "forward_direct",
+                        "message_id": msg_id,
+                        "message": f"Forwarded message {msg_id} directly to your Telegram account.",
+                    }
+                except Exception as fwd_exc:
+                    err_name = type(fwd_exc).__name__
+                    fallback_reason = f"Direct forward restricted ({err_name}); delivered via NexaPilot Bot chat instead."
+
+            if self.bot is None or not getattr(self.bot, "is_running", False) or getattr(self.bot, "client", None) is None:
+                return {"ok": False, "error": "BOT_OFFLINE", "message": "NexaPilot Bot client is not available for delivery."}
+
+            msg = await client.get_messages(source_chat, msg_id)
+            if not msg:
+                return {"ok": False, "error": "MESSAGE_NOT_FOUND", "message": f"Message {msg_id} not found in {raw_source}."}
+
+            meta = _extract_media_meta(msg)
+            orig_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+            chat_label = (
+                getattr(getattr(msg, "chat", None), "title", None)
+                or (f"@{getattr(getattr(msg, 'chat', None), 'username', '')}" if getattr(getattr(msg, "chat", None), "username", None) else raw_source)
+            )
+            caption_parts = [f"From: {chat_label} (msg #{msg_id})"]
+            if note:
+                caption_parts.append(f"Note: {note}")
+            if fallback_reason:
+                caption_parts.append(fallback_reason)
+            if orig_text:
+                caption_parts.append(f"\n{orig_text}")
+            full_caption = "\n".join(caption_parts)[:1020]
+            bot_cli = self.bot.client
+
+            if meta["has_media"]:
+                buf = await client.download_media(msg, in_memory=True)
+                if buf is None:
+                    return {"ok": False, "error": "DOWNLOAD_FAILED", "message": "Could not download media from source chat."}
+                raw_bytes = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+                if len(raw_bytes) > MAX_DELIVERY_MEDIA_BYTES:
+                    return {"ok": False, "error": "MEDIA_TOO_LARGE", "message": "Media exceeds 20 MB delivery limit."}
+                out_buf = io.BytesIO(raw_bytes)
+                mtype = meta["media_type"]
+                ext_map = {
+                    "photo": "photo.jpg",
+                    "video": "video.mp4",
+                    "voice": "voice.ogg",
+                    "audio": "audio.mp3",
+                    "animation": "anim.mp4",
+                    "sticker": "sticker.webp",
+                    "document": meta.get("file_name") or "file.bin",
+                }
+                out_buf.name = meta.get("file_name") or ext_map.get(mtype or "", "media.bin")
+
+                if mtype == "photo":
+                    await bot_cli.send_photo(chat_id=owner_user_id, photo=out_buf, caption=full_caption)
+                elif mtype == "video":
+                    await bot_cli.send_video(chat_id=owner_user_id, video=out_buf, caption=full_caption)
+                elif mtype == "voice":
+                    await bot_cli.send_voice(chat_id=owner_user_id, voice=out_buf, caption=full_caption)
+                elif mtype == "audio":
+                    await bot_cli.send_audio(chat_id=owner_user_id, audio=out_buf, caption=full_caption)
+                elif mtype == "animation":
+                    await bot_cli.send_animation(chat_id=owner_user_id, animation=out_buf, caption=full_caption)
+                elif mtype == "sticker":
+                    await bot_cli.send_sticker(chat_id=owner_user_id, sticker=out_buf)
+                    if full_caption:
+                        await bot_cli.send_message(chat_id=owner_user_id, text=full_caption)
+                else:
+                    await bot_cli.send_document(chat_id=owner_user_id, document=out_buf, caption=full_caption)
+
+                return {
+                    "ok": True,
+                    "method_used": "bot_chat",
+                    "fallback_used": bool(fallback_reason),
+                    "media_type": mtype,
+                    "message_id": msg_id,
+                    "message": fallback_reason or f"Delivered {mtype} from {chat_label} directly to your NexaPilot Bot chat.",
+                }
+
+            full_text = "\n".join(caption_parts)[:4000]
+            await bot_cli.send_message(chat_id=owner_user_id, text=full_text)
+            return {
+                "ok": True,
+                "method_used": "bot_chat",
+                "fallback_used": bool(fallback_reason),
+                "media_type": None,
+                "message_id": msg_id,
+                "message": fallback_reason or f"Delivered text message from {chat_label} directly to your NexaPilot Bot chat.",
+            }
+
+        # ----- Safe URL Media Downloader -----
+        if tool_name == "download_file_from_url":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            url = str(args.get("url") or "").strip()
+            file_path, mime_type, size_bytes = await _download_file_from_url_safe(url)
+            return {
+                "ok": True,
+                "file_path": file_path,
+                "mime_type": mime_type,
+                "size_bytes": size_bytes,
+                "message": f"Downloaded {size_bytes} bytes ({mime_type}) to {file_path}.",
+            }
+
+        # ----- Expanded Owner Account Control Tools -----
+        if tool_name == "send_media_message":
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            media_source = str(args.get("media_source") or "").strip()
+            media_type = str(args.get("media_type") or "photo").strip().lower()
+            caption = str(args.get("caption") or "").strip()[:1024]
+            if not media_source:
+                return {"ok": False, "error": "NO_MEDIA_SOURCE", "message": "Provide a local file path or http(s):// URL."}
+
+            dest = await client.get_chat(target)
+            if dest.type in (ChatType.PRIVATE, ChatType.BOT) and not cfg.get("perm_send_private"):
+                return self._deny("perm_send_private")
+            if dest.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not cfg.get("perm_post_groups"):
+                return self._deny("perm_post_groups")
+            if dest.type == ChatType.CHANNEL and not cfg.get("perm_post_channels"):
+                return self._deny("perm_post_channels")
+
+            dl_temp = None
+            try:
+                if media_source.lower().startswith(("http://", "https://")):
+                    dl_temp, _, _ = await _download_file_from_url_safe(media_source)
+                    use_path = dl_temp
+                else:
+                    use_path = media_source
+                    if not os.path.isfile(use_path):
+                        return {"ok": False, "error": "FILE_NOT_FOUND", "message": "Local media file not found."}
+
+                if media_type == "document":
+                    sent = await client.send_document(dest.id, document=use_path, caption=caption or None, parse_mode=ParseMode.DISABLED)
+                elif media_type == "video":
+                    sent = await client.send_video(dest.id, video=use_path, caption=caption or None, parse_mode=ParseMode.DISABLED)
+                elif media_type == "audio":
+                    sent = await client.send_audio(dest.id, audio=use_path, caption=caption or None, parse_mode=ParseMode.DISABLED)
+                else:
+                    sent = await client.send_photo(dest.id, photo=use_path, caption=caption or None, parse_mode=ParseMode.DISABLED)
+                return {
+                    "ok": True,
+                    "chat_id": dest.id,
+                    "message_id": getattr(sent, "id", None),
+                    "media_type": media_type,
+                    "message": f"Sent {media_type} to {dest.id}.",
+                }
+            finally:
+                if dl_temp and os.path.isfile(dl_temp):
+                    try:
+                        os.remove(dl_temp)
+                    except Exception:
+                        pass
+
+        if tool_name == "edit_sent_message":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            chat_id = _parse_chat_target(args.get("chat_id"))
+            msg_id = int(args["message_id"])
+            new_text = str(args.get("new_text") or "").strip()
+            if not new_text:
+                return {"ok": False, "error": "EMPTY_TEXT", "message": "new_text cannot be empty."}
+            await client.edit_message_text(chat_id=chat_id, message_id=msg_id, text=new_text, parse_mode=ParseMode.DISABLED)
+            return {"ok": True, "chat_id": str(chat_id), "message_id": msg_id, "message": f"Edited message {msg_id}."}
+
+        if tool_name == "pin_or_unpin_message":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            chat_id = _parse_chat_target(args.get("chat_id"))
+            msg_id = int(args["message_id"])
+            action = str(args.get("action") or "pin").strip().lower()
+            disable_notif = bool(args.get("disable_notification", True))
+            if action == "unpin":
+                await client.unpin_chat_message(chat_id=chat_id, message_id=msg_id)
+                return {"ok": True, "message": f"Unpinned message {msg_id} in {chat_id}."}
+            await client.pin_chat_message(chat_id=chat_id, message_id=msg_id, disable_notification=disable_notif)
+            return {"ok": True, "message": f"Pinned message {msg_id} in {chat_id}."}
+
+        if tool_name == "mark_chat_read":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            await client.read_chat_history(target)
+            return {"ok": True, "message": f"Marked messages in {target} as read."}
+
+        if tool_name == "search_chat_messages":
+            if not any(cfg.get(k) for k in ("perm_manage_account", "perm_control_server")):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            query = str(args.get("query") or "").strip()
+            lim = max(1, min(20, int(args.get("limit") or 10)))
+            results: list[dict[str, Any]] = []
+            async for m in client.search_messages(target, query=query, limit=lim):
+                results.append(_serialize_message_with_buttons(m))
+            return {"ok": True, "messages": results, "message": f"Found {len(results)} message(s) matching '{query}'."}
+
+        if tool_name == "get_user_info":
+            if not any(cfg.get(k) for k in ("perm_manage_account", "perm_send_private", "perm_control_server")):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            u = await client.get_users(target)
+            bio = ""
+            try:
+                c = await client.get_chat(u.id)
+                bio = (getattr(c, "bio", None) or "")[:400]
+            except Exception:
+                pass
+            st = getattr(u, "status", None)
+            return {
+                "ok": True,
+                "id": u.id,
+                "first_name": getattr(u, "first_name", "") or "",
+                "last_name": getattr(u, "last_name", "") or "",
+                "username": f"@{u.username}" if getattr(u, "username", None) else None,
+                "bio": bio,
+                "is_bot": bool(getattr(u, "is_bot", False)),
+                "is_premium": bool(getattr(u, "is_premium", False)),
+                "status": getattr(st, "name", str(st)) if st else None,
+                "message": f"Fetched user info for {u.id}.",
+            }
+
+        if tool_name == "block_or_unblock_user":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            action = str(args.get("action") or "block").strip().lower()
+            if action == "unblock":
+                await client.unblock_user(target)
+                return {"ok": True, "message": f"Unblocked user {target}."}
+            await client.block_user(target)
+            return {"ok": True, "message": f"Blocked user {target}."}
+
+        if tool_name == "archive_or_unarchive_chat":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            action = str(args.get("action") or "archive").strip().lower()
+            if action == "unarchive":
+                await client.unarchive_chats(target)
+                return {"ok": True, "message": f"Unarchived chat {target}."}
+            await client.archive_chats(target)
+            return {"ok": True, "message": f"Archived chat {target}."}
+
+        if tool_name == "get_or_export_invite_link":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            chat_id = _parse_chat_target(args.get("chat_id"))
+            chat = await client.get_chat(chat_id)
+            link = getattr(chat, "invite_link", None)
+            if not link:
+                link = await client.export_chat_invite_link(chat.id)
+            return {"ok": True, "chat_id": chat.id, "invite_link": link, "message": f"Invite link for {chat.title or chat.id}: {link}"}
+
+        if tool_name == "copy_or_forward_message":
+            _, client = await self._get_owner_client(owner_user_id)
+            from_chat = _parse_chat_target(args.get("from_chat"))
+            to_chat = _parse_chat_target(args.get("to_chat"))
+            msg_id = int(args["message_id"])
+            hide_sender = bool(args.get("hide_sender", False))
+            dest = await client.get_chat(to_chat)
+            if dest.type in (ChatType.PRIVATE, ChatType.BOT) and not cfg.get("perm_send_private"):
+                return self._deny("perm_send_private")
+            if dest.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not cfg.get("perm_post_groups"):
+                return self._deny("perm_post_groups")
+            if dest.type == ChatType.CHANNEL and not cfg.get("perm_post_channels"):
+                return self._deny("perm_post_channels")
+            if hide_sender:
+                sent = await client.copy_message(chat_id=dest.id, from_chat_id=from_chat, message_id=msg_id)
+                return {"ok": True, "chat_id": dest.id, "message_id": getattr(sent, "id", None), "message": f"Copied message {msg_id} to {dest.id}."}
+            await client.forward_messages(chat_id=dest.id, from_chat_id=from_chat, message_ids=msg_id)
+            return {"ok": True, "chat_id": dest.id, "message": f"Forwarded message {msg_id} to {dest.id}."}
+
+        if tool_name == "get_saved_messages":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            lim = max(1, min(20, int(args.get("limit") or 10)))
+            msgs: list[dict[str, Any]] = []
+            async for m in client.get_chat_history("me", limit=lim):
+                msgs.append(_serialize_message_with_buttons(m))
+            return {"ok": True, "messages": msgs, "message": f"Fetched {len(msgs)} message(s) from Saved Messages."}
+
+        if tool_name == "send_chat_action":
+            if not cfg.get("perm_manage_account"):
+                return self._deny("perm_manage_account")
+            _, client = await self._get_owner_client(owner_user_id)
+            target = _parse_chat_target(args.get("target"))
+            act_str = str(args.get("action") or "typing").strip().lower()
+            action_map = {
+                "typing": ChatAction.TYPING,
+                "upload_photo": ChatAction.UPLOAD_PHOTO,
+                "record_audio": ChatAction.RECORD_AUDIO,
+                "upload_document": ChatAction.UPLOAD_DOCUMENT,
+                "cancel": ChatAction.CANCEL,
+            }
+            await client.send_chat_action(target, action_map.get(act_str, ChatAction.TYPING))
+            return {"ok": True, "message": f"Sent chat action '{act_str}' to {target}."}
 
         # ----- Group 2: NexaPilot Server Control Tools (All require perm_control_server unless safe helper in demo mode) -----
         if tool_name in (
@@ -2352,8 +3192,10 @@ class NexaAgentEngine:
             )
             if attached_photo_path:
                 extra_parts.append(
-                    f"OWNER ATTACHED A PHOTO saved at local path: {attached_photo_path}. "
-                    f"If the owner asked to set it as their profile photo, call update_profile_photo(photo_path='{attached_photo_path}')."
+                    f"OWNER ATTACHED A PHOTO/FILE saved at local path: {attached_photo_path}. "
+                    f"You can pass this exact path to update_profile_photo(photo_source='{attached_photo_path}'), "
+                    f"inspect_local_image(file_path='{attached_photo_path}'), or "
+                    f"send_media_message(target=..., media_source='{attached_photo_path}') depending on what the owner asked."
                 )
 
         try:

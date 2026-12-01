@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -293,3 +294,52 @@ class AIProxyPool:
                 await self._mark_cooldown(node.id, last_error)
 
         raise AIProxyPoolError(f"All AI proxy servers failed for TTS. Last error: {last_error}")
+
+    async def analyze_image_bytes(
+        self,
+        image_bytes: bytes,
+        prompt: str = "Describe everything clearly and extract any exact text, numbers, codes, or details visible in this image.",
+        mime_type: str = "image/jpeg",
+    ) -> str:
+        """
+        Analyze an image via the existing 6-proxy round-robin pool.
+        When /chat/completions receives an image_url content block, the proxy automatically
+        switches to its configured Vision model (e.g. qwen/qwen3.8-27b).
+        """
+        if not image_bytes:
+            raise AIProxyPoolError("Cannot analyze empty image bytes.")
+        clean_mime = (mime_type or "image/jpeg").split(";")[0].strip().lower()
+        if not clean_mime.startswith("image/"):
+            clean_mime = "image/jpeg"
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        data_url = f"data:{clean_mime};base64,{b64}"
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (prompt or "").strip()
+                        or "Describe everything clearly and extract any exact text, numbers, codes, or details visible in this image.",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_url},
+                    },
+                ],
+            }
+        ]
+        resp = await self.chat_completion(
+            messages=messages,
+            tools=None,
+            tool_choice="none",
+            temperature=0.2,
+        )
+        choice = (resp.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts = [str(p.get("text") or "") for p in content if isinstance(p, dict)]
+            return "\n".join(p for p in parts if p).strip()
+        return str(content or "").strip()
