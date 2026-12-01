@@ -45,6 +45,7 @@
     logoutConfirm: false,
     templates: null,
     campaigns: null,
+    groups: null,
     schedules: null,
     autoReplies: null,
     plans: null,
@@ -198,8 +199,8 @@
     const tabs = [
       { id: "dashboard", label: "Home", icon: "dashboard" },
       { id: "account", label: "Account", icon: "account" },
-      { id: "campaigns", label: "Campaigns", icon: "megaphone" },
-      { id: "templates", label: "Templates", icon: "template" },
+      { id: "campaigns", label: "Auto Post", icon: "megaphone" },
+      { id: "templates", label: "Messages", icon: "template" },
       { id: "plans", label: "Plans", icon: "crown" },
     ];
     inner.innerHTML = tabs
@@ -231,6 +232,7 @@
       if (refresh) {
         state.templates = null;
         state.campaigns = null;
+        state.groups = null;
         state.schedules = null;
         state.autoReplies = null;
         state.plans = null;
@@ -349,7 +351,7 @@
           <div class="gate-badge" style="background:var(--emerald-soft);color:#34D399;">${I("gift", 28)}</div>
           <h2 style="margin:0 0 8px;font-size:20px;">Claim Your 7-Day Free Trial</h2>
           <p style="color:var(--text-muted);margin:0 0 18px;font-size:13px;">
-            Start automating Telegram broadcasts immediately with 1 account, 2 templates, and 1 active campaign — zero card required.
+            Start auto-posting to your Telegram groups immediately with 1 account, 2 saved messages, 1 Auto Post, and AI Agent helper — zero card required.
           </p>
           <div style="display:grid;gap:10px;">
             <button id="btn-claim-trial" class="btn btn-emerald btn-full" type="button">${I("gift", 17)} Claim 7-Day Starter Trial</button>
@@ -385,6 +387,11 @@
   function renderDashboard() {
     const { entitlement, account, counts, timezone } = state.boot;
     const isOnline = Boolean(account && account.is_online);
+    const agentBadge = entitlement.can_use_agent_autonomous
+      ? { cls: "pill-emerald", text: "Full Auto" }
+      : entitlement.can_use_agent_task
+      ? { cls: "pill-emerald", text: entitlement.effective_plan === "trial" ? "Trial Active" : "Task Mode" }
+      : { cls: "pill-blue", text: "Free Chat Demo" };
 
     $("app-root").innerHTML = `
       <section class="card card-hero">
@@ -393,7 +400,7 @@
           <span class="pill pill-muted">${I("clock", 12)} ${esc(timezone || "UTC")}</span>
         </div>
         <div style="font-size:13px;color:var(--text-muted);">
-          ${entitlement.is_active ? "All eligible automation modules are unlocked and ready." : "Your plan is currently inactive. Upgrade or refer friends to resume."}
+          ${entitlement.is_active ? "1. Save a message → 2. Pick groups → 3. Tap Start Auto Post." : "Your plan is currently inactive. Chat with our AI Helper or upgrade to resume."}
         </div>
         <div class="countdown-box">
           <div>
@@ -408,7 +415,7 @@
 
       <section class="card">
         <div class="card-header" style="margin-bottom:8px;">
-          <h3 class="card-title">${I("account", 17)} Connected Userbot</h3>
+          <h3 class="card-title">${I("account", 17)} Connected Account</h3>
           ${account
             ? `<span class="pill ${isOnline ? "pill-emerald" : "pill-crimson"}"><span class="status-dot ${isOnline ? "online" : "offline"}"></span>${isOnline ? "Online" : "Offline"}</span>`
             : `<span class="pill pill-muted">Not Connected</span>`}
@@ -427,14 +434,14 @@
 
       <div class="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-top"><span>Active Campaigns</span>${I("megaphone", 15)}</div>
+          <div class="kpi-top"><span>Active Auto Posts</span>${I("megaphone", 15)}</div>
           <div class="kpi-val">${counts.active_campaigns}<span style="font-size:13px;color:var(--text-dim);">/${entitlement.max_campaigns}</span></div>
-          <div class="kpi-sub">${counts.total_campaigns} total created</div>
+          <div class="kpi-sub">${counts.total_campaigns} total Auto Posts</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-top"><span>Templates</span>${I("template", 15)}</div>
+          <div class="kpi-top"><span>My Messages</span>${I("template", 15)}</div>
           <div class="kpi-val">${counts.templates}<span style="font-size:13px;color:var(--text-dim);">/${entitlement.max_templates}</span></div>
-          <div class="kpi-sub">Saved message presets</div>
+          <div class="kpi-sub">Saved posts ready to send</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-top"><span>Scheduled</span>${I("clock", 15)}</div>
@@ -454,17 +461,17 @@
 
       <section class="card card-hero" style="margin-bottom:12px;">
         <div class="card-header" style="margin-bottom:8px;">
-          <h3 class="card-title">${I("bot", 18)} Autonomous AI Agent</h3>
-          <span class="pill ${entitlement.can_use_agent_task ? "pill-emerald" : "pill-gold"}">${entitlement.can_use_agent_autonomous ? "Full Auto" : entitlement.can_use_agent_task ? "Task Mode" : "Premium+"}</span>
+          <h3 class="card-title">${I("bot", 18)} AI Agent Assistant</h3>
+          <span class="pill ${agentBadge.cls}">${agentBadge.text}</span>
         </div>
         <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted);">
-          Chat with your AI Agent, configure persona & rules, and control all 7 security permissions.
+          Chat in Bangla, Banglish, or English — ask the Agent to post to your groups or answer questions anytime.
         </p>
-        <button id="dash-go-agent" class="btn btn-emerald btn-full" type="button">${I("bot", 16)} Open AI Agent Hub</button>
+        <button id="dash-go-agent" class="btn btn-emerald btn-full" type="button">${I("bot", 16)} Open AI Agent Chat</button>
       </section>
 
       <div class="btn-row">
-        <button id="dash-go-cmp" class="btn btn-blue" type="button">${I("megaphone", 16)} Campaigns</button>
+        <button id="dash-go-cmp" class="btn btn-blue" type="button">${I("megaphone", 16)} Auto Post</button>
         <button id="dash-go-ref" class="btn btn-ghost" type="button">${I("users", 16)} Refer & Earn</button>
       </div>`;
 
@@ -787,14 +794,33 @@
   }
 
   // =========================================================================
-  // TAB 3: CAMPAIGNS & SCHEDULES
+  // TAB 3: AUTO POST (VISUAL GROUP PICKER + SMART DEFAULTS) & SCHEDULES
   // =========================================================================
+
+  const AVATAR_PALETTE = ["#2563EB", "#7C3AED", "#059669", "#D97706", "#DC2626", "#0891B2", "#4F46E5", "#DB2777"];
+
+  function groupInitials(title) {
+    const words = String(title || "G").trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    return String(words[0] || "G").slice(0, 2).toUpperCase();
+  }
+
+  function groupAvatarColor(chatId) {
+    const n = Math.abs(Number(chatId) || 0);
+    return AVATAR_PALETTE[n % AVATAR_PALETTE.length];
+  }
+
+  function groupPhotoSrc(photoUrl) {
+    const initData = (tg && tg.initData) || "";
+    const sep = photoUrl.includes("?") ? "&" : "?";
+    return `${photoUrl}${sep}init_data=${encodeURIComponent(initData)}`;
+  }
 
   async function renderCampaignsTab() {
     const sub = state.subTab.campaigns;
     $("app-root").innerHTML = `
       <div class="segmented">
-        <button class="seg-btn ${sub === "campaigns" ? "active" : ""}" data-sub="campaigns" type="button">Campaigns</button>
+        <button class="seg-btn ${sub === "campaigns" ? "active" : ""}" data-sub="campaigns" type="button">Auto Post</button>
         <button class="seg-btn ${sub === "schedules" ? "active" : ""}" data-sub="schedules" type="button">Schedules</button>
       </div>
       <div id="cmp-pane"><div class="skeleton" style="height:120px;"></div></div>`;
@@ -826,14 +852,17 @@
       $("cmp-pane").innerHTML = `
         <div class="card">
           <div class="card-header" style="margin-bottom:6px;">
-            <span style="font-weight:700;">Campaign Quota</span>
+            <span style="font-weight:700;">Active Auto Posts</span>
             <span class="mono">${list.length} / ${maxC}</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <button id="btn-new-cmp" class="btn btn-blue btn-full" style="margin-top:10px;" type="button">${I("plus", 16)} New Broadcast Campaign</button>
+          <div class="step-guide" style="margin:10px 0;">
+            1. Pick a message &rarr; 2. Select groups &rarr; 3. Tap Start
+          </div>
+          <button id="btn-new-cmp" class="btn btn-emerald btn-full" type="button">${I("plus", 16)} + New Auto Post</button>
         </div>
         ${list.length === 0
-          ? `<div class="empty-state">No campaigns yet. Tap <strong>New Broadcast Campaign</strong> to launch one.</div>`
+          ? `<div class="empty-state">No Auto Posts yet. Tap <strong>+ New Auto Post</strong> to post to your groups in 3 easy steps.</div>`
           : list.map((c) => {
               const st = String(c.status || "idle").toLowerCase();
               const pill = st === "running" ? "pill-emerald" : st === "paused" ? "pill-gold" : "pill-muted";
@@ -843,33 +872,40 @@
                   <div class="item-top">
                     <div>
                       <div class="item-title">${esc(c.name)}</div>
-                      <div class="mono" style="color:var(--text-dim);">${esc(c.id)} · TPL ${esc(c.template_id)}</div>
+                      <div class="mono" style="color:var(--text-dim);">${esc(c.id)} · Message ${esc(c.template_id)}</div>
                     </div>
                     <span class="pill ${pill}">${esc(st.toUpperCase())}</span>
                   </div>
                   <div class="item-meta">
-                    <span>Mode: ${esc(c.target_mode)}</span>
                     <span>Groups: ${groupsCount}</span>
                     <span>Delay: ${esc(c.delay_seconds)}s</span>
-                    <span>Sent: ${esc(c.sent_count || 0)}</span>
+                    <span>Repeat: ${c.repeat_interval_minutes ? esc(c.repeat_interval_minutes) + "m" : "Once"}</span>
+                    <span>Sent: ${esc(c.total_sent ?? c.sent_count ?? 0)}</span>
                   </div>
                   <div class="btn-row">
                     ${st === "running"
                       ? `<button class="btn btn-gold btn-sm" data-act="pause" data-id="${esc(c.id)}">${I("pause", 13)} Pause</button>`
                       : `<button class="btn btn-emerald btn-sm" data-act="start" data-id="${esc(c.id)}">${I("play", 13)} Start</button>`}
+                    <button class="btn btn-ghost btn-sm" data-edit="${esc(c.id)}">Edit</button>
                     <button class="btn btn-ghost btn-sm" data-act="stop" data-id="${esc(c.id)}">${I("stop", 13)} Stop</button>
                     <button class="btn btn-danger-outline btn-sm" data-del="${esc(c.id)}">${I("trash", 13)}</button>
                   </div>
                 </div>`;
             }).join("")}`;
 
-      $("btn-new-cmp").addEventListener("click", openNewCampaignSheet);
+      $("btn-new-cmp").addEventListener("click", () => openAutoPostSheet(null));
+      $("cmp-pane").querySelectorAll("[data-edit]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const found = list.find((item) => item.id === btn.dataset.edit);
+          if (found) openAutoPostSheet(found);
+        });
+      });
       $("cmp-pane").querySelectorAll("[data-act]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           btn.disabled = true;
           try {
             await api(`/campaigns/${btn.dataset.id}/${btn.dataset.act}`, { method: "POST" });
-            toast(`Campaign ${btn.dataset.act} executed`, "success");
+            toast(`Auto Post ${btn.dataset.act}ed`, "success");
             await loadAndRenderCampaigns();
           } catch (err) {
             toast(err.message, "error");
@@ -882,7 +918,7 @@
           btn.disabled = true;
           try {
             await api(`/campaigns/${btn.dataset.del}`, { method: "DELETE" });
-            toast("Campaign deleted", "success");
+            toast("Auto Post deleted", "success");
             await loadAndRenderCampaigns();
           } catch (err) {
             toast(err.message, "error");
@@ -895,61 +931,345 @@
     }
   }
 
-  function openNewCampaignSheet() {
+  function openAutoPostSheet(existing) {
+    const isEdit = Boolean(existing);
     const tpls = (state.templates && state.templates.templates) || [];
-    if (!tpls.length) {
-      toast("Create at least one Template first.", "error");
-      state.tab = "templates";
-      render();
-      return;
-    }
-    const opts = tpls.map((t) => `<option value="${esc(t.id)}">${esc(t.id)} — ${esc(String(t.text || "").slice(0, 38))}</option>`).join("");
+    const hasTpls = tpls.length > 0;
+
+    let msgMode = hasTpls ? "saved" : "quick";
+    let pickMode = isEdit ? "selected" : "all_groups";
+    let searchQuery = "";
+    let showManual = false;
+    let advOpen = false;
+    let groupsList = Array.isArray(state.groups) ? state.groups : null;
+    let loadingGroups = false;
+
+    const selectedIds = new Set(
+      isEdit && Array.isArray(existing.target_groups)
+        ? existing.target_groups.map((g) => Number(g.chat_id)).filter((n) => !Number.isNaN(n))
+        : []
+    );
+
+    const opts = tpls
+      .map(
+        (t) =>
+          `<option value="${esc(t.id)}" ${isEdit && existing.template_id === t.id ? "selected" : ""}>${esc(t.id)} — ${esc(String(t.text || "").replace(/\s+/g, " ").slice(0, 42))}</option>`
+      )
+      .join("");
+
+    const defaultDelay = isEdit ? Number(existing.delay_seconds || 30) : 30;
+    const defaultRepeat = isEdit ? Number(existing.repeat_interval_minutes ?? 15) : 15;
+    const defaultMax = isEdit ? Number(existing.max_groups || 0) : 0;
+    const defaultName = isEdit ? String(existing.name || "") : "";
+
     openSheet(
-      "New Broadcast Campaign",
+      isEdit ? `Edit Auto Post (${existing.id})` : "New Auto Post",
       `
-      <div class="field"><label>Campaign Name</label><input id="c-name" class="input" placeholder="e.g. Daily Promo Blast" /></div>
-      <div class="field"><label>Template</label><select id="c-tpl" class="select">${opts}</select></div>
-      <div class="field">
-        <label>Target Mode</label>
-        <select id="c-mode" class="select">
-          <option value="buysell">Buy/Sell Groups</option>
-          <option value="all_groups">All Groups</option>
-          <option value="keywords">Keyword Match</option>
-          <option value="folder">Telegram Folder</option>
-        </select>
+      <div class="step-guide">1. Pick a message &rarr; 2. Select groups &rarr; 3. Tap ${isEdit ? "Save Changes" : "Start Auto Post"}</div>
+
+      <div class="step-heading">
+        <span><span class="step-num">1</span>Choose Message to Post</span>
+        ${hasTpls ? `<button id="ap-toggle-msg" class="link-subtle" type="button">Write new message</button>` : ""}
       </div>
-      <div class="field"><label>Folder Name / Keywords (optional, comma-separated)</label><input id="c-extra" class="input" placeholder="e.g. crypto, market" /></div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div class="field"><label>Delay (sec)</label><input id="c-delay" class="input mono" type="number" value="15" min="5" /></div>
-        <div class="field"><label>Repeat (min)</label><input id="c-repeat" class="input mono" type="number" value="60" min="0" /></div>
+      <div id="ap-saved-wrap" class="field ${msgMode === "saved" ? "" : "hidden"}">
+        <select id="ap-tpl" class="select">${opts}</select>
       </div>
-      <button id="c-submit" class="btn btn-emerald btn-full" type="button">${I("check", 16)} Create Campaign</button>`,
+      <div id="ap-quick-wrap" class="field ${msgMode === "quick" ? "" : "hidden"}">
+        <textarea id="ap-quick-text" class="textarea" placeholder="Write the message you want to post to groups..."></textarea>
+        <div class="field-hint">This message will be saved automatically to My Messages.</div>
+      </div>
+
+      <div class="step-heading">
+        <span><span class="step-num">2</span>Select Groups</span>
+        <span id="ap-selected-badge" class="pill pill-emerald">Selected: All Groups</span>
+      </div>
+      <div class="segmented" style="margin-bottom:10px;">
+        <button id="ap-mode-all" class="seg-btn ${pickMode === "all_groups" ? "active" : ""}" type="button">Auto Select All Groups</button>
+        <button id="ap-mode-pick" class="seg-btn ${pickMode === "selected" ? "active" : ""}" type="button">Pick Specific Groups</button>
+      </div>
+
+      <div id="ap-picker-wrap" class="${pickMode === "selected" ? "" : "hidden"}">
+        <div class="gp-sticky-bar">
+          <input id="ap-search" class="input" placeholder="Search groups (e.g. buy sell)..." />
+          <div class="gp-pills">
+            <button id="ap-sel-all" class="gp-pill-btn" type="button">${I("check", 12)} Select All</button>
+            <button id="ap-clear-all" class="gp-pill-btn" type="button">Clear All</button>
+            <button id="ap-refresh-groups" class="gp-pill-btn" type="button">${I("refresh", 12)} Refresh Groups</button>
+          </div>
+        </div>
+        <div id="ap-group-list" class="gp-list"></div>
+      </div>
+
+      <div style="margin-top:6px;">
+        <button id="ap-toggle-manual" class="link-subtle" type="button">Or paste group @usernames manually</button>
+        <div id="ap-manual-wrap" class="field hidden" style="margin-top:6px;">
+          <textarea id="ap-manual-input" class="textarea mono" style="min-height:66px;" placeholder="@buysellgroup1, @marketgroup2 (comma or newline separated)"></textarea>
+        </div>
+      </div>
+
+      <div class="accordion">
+        <button id="ap-adv-toggle" class="accordion-trigger" type="button">
+          <div>
+            <div style="font-weight:700;font-size:13px;">Advanced Settings</div>
+            <div class="accordion-sub">Auto-optimized by default (${defaultDelay}s delay · ${defaultRepeat}m repeat) — tap to customize</div>
+          </div>
+          <span id="ap-adv-arrow" style="color:var(--text-muted);font-size:12px;">&#9662;</span>
+        </button>
+        <div id="ap-adv-body" class="accordion-body hidden">
+          <div class="field" style="margin-top:10px;">
+            <label>Auto Post Name (optional)</label>
+            <input id="ap-name" class="input" value="${esc(defaultName)}" placeholder="e.g. Daily Buy/Sell Post" />
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field">
+              <label>Delay Between Groups (sec)</label>
+              <input id="ap-delay" class="input mono" type="number" value="${defaultDelay}" min="5" max="3600" />
+            </div>
+            <div class="field">
+              <label>Repeat Cycle (min, 0 = once)</label>
+              <input id="ap-repeat" class="input mono" type="number" value="${defaultRepeat}" min="0" />
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label>Max Groups Limit (0 = all selected)</label>
+            <input id="ap-max" class="input mono" type="number" value="${defaultMax}" min="0" />
+          </div>
+        </div>
+      </div>
+
+      <button id="ap-submit" class="btn btn-emerald btn-full" type="button" style="padding:13px 16px;font-size:14.5px;">
+        ${I(isEdit ? "check" : "play", 17)} ${isEdit ? "Save Changes" : "Start Auto Post"}
+      </button>`,
       () => {
-        $("c-submit").addEventListener("click", async (e) => {
-          const name = $("c-name").value.trim();
-          const mode = $("c-mode").value;
-          const extra = $("c-extra").value.trim();
-          if (name.length < 2) return toast("Enter a campaign name.", "error");
-          e.currentTarget.disabled = true;
-          try {
-            await api("/campaigns", {
-              method: "POST",
-              body: {
-                name,
-                template_id: $("c-tpl").value,
-                target_mode: mode,
-                folder_name: mode === "folder" ? extra : null,
-                keywords: mode === "keywords" ? extra.split(",").map((s) => s.trim()).filter(Boolean) : [],
-                delay_seconds: Number($("c-delay").value) || 15,
-                repeat_interval_minutes: Number($("c-repeat").value) || 0,
-              },
+        const updateCounterBadge = () => {
+          const badge = $("ap-selected-badge");
+          if (!badge) return;
+          if (pickMode === "all_groups") {
+            const total = groupsList ? groupsList.length : 0;
+            badge.textContent = total > 0 ? `Selected: All (${total} Groups)` : "Selected: All Groups";
+          } else {
+            badge.textContent = `Selected: ${selectedIds.size} Group${selectedIds.size === 1 ? "" : "s"}`;
+          }
+        };
+
+        const renderGroupRows = () => {
+          const listEl = $("ap-group-list");
+          if (!listEl) return;
+          if (loadingGroups) {
+            listEl.innerHTML = `
+              <div class="skeleton" style="height:52px;"></div>
+              <div class="skeleton" style="height:52px;"></div>
+              <div class="skeleton" style="height:52px;"></div>`;
+            return;
+          }
+          if (!groupsList || groupsList.length === 0) {
+            listEl.innerHTML = `<div class="empty-state" style="padding:18px 8px;">No groups found on your connected account. Join groups in Telegram or tap <strong>Refresh Groups</strong>.</div>`;
+            updateCounterBadge();
+            return;
+          }
+
+          const q = searchQuery.trim().toLowerCase();
+          const filtered = q
+            ? groupsList.filter((g) => {
+                const t = String(g.title || "").toLowerCase();
+                const u = String(g.username || "").toLowerCase();
+                return t.includes(q) || u.includes(q) || String(g.index) === q;
+              })
+            : groupsList;
+
+          if (!filtered.length) {
+            listEl.innerHTML = `<div class="empty-state" style="padding:16px 8px;">No groups match "${esc(searchQuery)}".</div>`;
+            updateCounterBadge();
+            return;
+          }
+
+          listEl.innerHTML = filtered
+            .map((g) => {
+              const cid = Number(g.chat_id);
+              const isSel = selectedIds.has(cid);
+              const bg = groupAvatarColor(cid);
+              const initials = groupInitials(g.title);
+              const subParts = [];
+              if (g.username) subParts.push(`@${g.username}`);
+              if (g.members_count) subParts.push(`${g.members_count} members`);
+              const subText = subParts.join(" · ") || "Private Group";
+              const imgHtml = g.has_photo
+                ? `<img src="${esc(groupPhotoSrc(g.photo_url))}" alt="" loading="lazy" onerror="this.remove()" />`
+                : "";
+              return `
+                <div class="gp-row ${isSel ? "selected" : ""}" data-gid="${cid}">
+                  <span class="gp-idx">#${esc(g.index)}</span>
+                  <div class="gp-avatar" style="background:${bg};">
+                    <span>${esc(initials)}</span>
+                    ${imgHtml}
+                  </div>
+                  <div class="gp-info">
+                    <div class="gp-title">${esc(g.title)}</div>
+                    <div class="gp-sub">${esc(subText)}</div>
+                  </div>
+                  <span class="gp-check">${isSel ? I("check", 13) : ""}</span>
+                </div>`;
+            })
+            .join("");
+
+          listEl.querySelectorAll(".gp-row").forEach((row) => {
+            row.addEventListener("click", () => {
+              const cid = Number(row.getAttribute("data-gid"));
+              if (selectedIds.has(cid)) selectedIds.delete(cid);
+              else selectedIds.add(cid);
+              haptic("light");
+              row.classList.toggle("selected", selectedIds.has(cid));
+              const chk = row.querySelector(".gp-check");
+              if (chk) chk.innerHTML = selectedIds.has(cid) ? I("check", 13) : "";
+              updateCounterBadge();
             });
+          });
+          updateCounterBadge();
+        };
+
+        const fetchGroups = async (forceRefresh = false) => {
+          if (loadingGroups) return;
+          loadingGroups = true;
+          renderGroupRows();
+          try {
+            const res = await api(`/account/groups${forceRefresh ? "?refresh=true" : ""}`);
+            groupsList = res.groups || [];
+            state.groups = groupsList;
+          } catch (err) {
+            toast(err.message, "error");
+            groupsList = groupsList || [];
+          } finally {
+            loadingGroups = false;
+            renderGroupRows();
+          }
+        };
+
+        // Preload groups right away so total count & picker are instant
+        if (!groupsList) fetchGroups(false);
+        else {
+          renderGroupRows();
+          updateCounterBadge();
+        }
+
+        const msgToggle = $("ap-toggle-msg");
+        if (msgToggle) {
+          msgToggle.addEventListener("click", () => {
+            msgMode = msgMode === "saved" ? "quick" : "saved";
+            $("ap-saved-wrap").classList.toggle("hidden", msgMode !== "saved");
+            $("ap-quick-wrap").classList.toggle("hidden", msgMode !== "quick");
+            msgToggle.textContent = msgMode === "saved" ? "Write new message" : "Pick saved message";
+          });
+        }
+
+        $("ap-mode-all").addEventListener("click", () => {
+          pickMode = "all_groups";
+          $("ap-mode-all").classList.add("active");
+          $("ap-mode-pick").classList.remove("active");
+          $("ap-picker-wrap").classList.add("hidden");
+          haptic("light");
+          updateCounterBadge();
+        });
+
+        $("ap-mode-pick").addEventListener("click", () => {
+          pickMode = "selected";
+          $("ap-mode-pick").classList.add("active");
+          $("ap-mode-all").classList.remove("active");
+          $("ap-picker-wrap").classList.remove("hidden");
+          haptic("light");
+          if (!groupsList) fetchGroups(false);
+          else renderGroupRows();
+        });
+
+        $("ap-search").addEventListener("input", (ev) => {
+          searchQuery = ev.target.value || "";
+          renderGroupRows();
+        });
+
+        $("ap-sel-all").addEventListener("click", () => {
+          if (!groupsList) return;
+          const q = searchQuery.trim().toLowerCase();
+          groupsList.forEach((g) => {
+            if (
+              !q ||
+              String(g.title || "").toLowerCase().includes(q) ||
+              String(g.username || "").toLowerCase().includes(q)
+            ) {
+              selectedIds.add(Number(g.chat_id));
+            }
+          });
+          haptic("light");
+          renderGroupRows();
+        });
+
+        $("ap-clear-all").addEventListener("click", () => {
+          selectedIds.clear();
+          haptic("light");
+          renderGroupRows();
+        });
+
+        $("ap-refresh-groups").addEventListener("click", () => {
+          haptic("light");
+          fetchGroups(true);
+        });
+
+        $("ap-toggle-manual").addEventListener("click", () => {
+          showManual = !showManual;
+          $("ap-manual-wrap").classList.toggle("hidden", !showManual);
+        });
+
+        $("ap-adv-toggle").addEventListener("click", () => {
+          advOpen = !advOpen;
+          $("ap-adv-body").classList.toggle("hidden", !advOpen);
+          $("ap-adv-arrow").innerHTML = advOpen ? "&#9652;" : "&#9662;";
+        });
+
+        $("ap-submit").addEventListener("click", async (e) => {
+          const quickText = msgMode === "quick" ? ($("ap-quick-text").value || "").trim() : "";
+          const tplId = msgMode === "saved" ? ($("ap-tpl") ? $("ap-tpl").value : "") : null;
+          if (msgMode === "quick" && !quickText) {
+            return toast("Please write a message to post.", "error");
+          }
+          if (msgMode === "saved" && !tplId) {
+            return toast("Please choose a saved message.", "error");
+          }
+
+          const manualRaw = ($("ap-manual-input").value || "").trim();
+          const manualGroups = manualRaw
+            ? manualRaw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)
+            : [];
+
+          if (pickMode === "selected" && selectedIds.size === 0 && manualGroups.length === 0) {
+            return toast("Select at least 1 group or switch to Auto Select All.", "error");
+          }
+
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const payload = {
+              name: ($("ap-name").value || "").trim(),
+              template_id: tplId,
+              quick_message_text: quickText || null,
+              target_mode: pickMode,
+              selected_group_ids: pickMode === "selected" ? Array.from(selectedIds) : [],
+              manual_groups: manualGroups,
+              delay_seconds: Math.max(5, Number($("ap-delay").value) || 30),
+              repeat_interval_minutes: Math.max(0, Number($("ap-repeat").value ?? 15)),
+              max_groups: Math.max(0, Number($("ap-max").value) || 0),
+              auto_start: !isEdit,
+            };
+            if (isEdit) {
+              await api(`/campaigns/${existing.id}`, { method: "PUT", body: payload });
+              toast("Auto Post updated!", "success");
+            } else {
+              await api("/campaigns", { method: "POST", body: payload });
+              toast("Auto Post started!", "success");
+            }
+            state.templates = null;
             closeSheet();
-            toast("Campaign created!", "success");
             await loadAndRenderCampaigns();
           } catch (err) {
             toast(err.message, "error");
-            e.currentTarget.disabled = false;
+            btn.disabled = false;
           }
         });
       }
@@ -970,7 +1290,7 @@
           <div class="lock-card">
             <div class="lock-icon-wrap">${I("lock", 24)}</div>
             <h3 style="margin:0 0 6px;font-size:16px;">Scheduled Posts — Premium Feature</h3>
-            <p style="margin:0 0 16px;color:var(--text-muted);font-size:13px;">Automate one-time and recurring scheduled broadcasts by upgrading to Premium or Ultra.</p>
+            <p style="margin:0 0 16px;color:var(--text-muted);font-size:13px;">Automate one-time and recurring scheduled posts by upgrading to Premium or Ultra.</p>
             <button id="btn-unlock-sched" class="btn btn-blue" type="button">${I("crown", 16)} Unlock with Premium</button>
           </div>`;
         $("btn-unlock-sched").addEventListener("click", () => { state.tab = "plans"; render(); });
@@ -986,7 +1306,7 @@
               <div class="item-card">
                 <div class="item-top">
                   <div>
-                    <div class="item-title">Template ${esc(s.template_id)}</div>
+                    <div class="item-title">Message ${esc(s.template_id)}</div>
                     <div class="mono" style="color:var(--text-muted);">Chat: ${esc(s.target_chat_id)}</div>
                   </div>
                   <button class="btn btn-danger-outline btn-sm" data-sdel="${esc(s.id)}">${I("trash", 13)}</button>
@@ -1017,12 +1337,12 @@
 
   function openNewScheduleSheet() {
     const tpls = (state.templates && state.templates.templates) || [];
-    if (!tpls.length) return toast("Create a Template first.", "error");
+    if (!tpls.length) return toast("Save a Message first.", "error");
     const opts = tpls.map((t) => `<option value="${esc(t.id)}">${esc(t.id)} — ${esc(String(t.text || "").slice(0, 38))}</option>`).join("");
     openSheet(
       "New Scheduled Post",
       `
-      <div class="field"><label>Template</label><select id="s-tpl" class="select">${opts}</select></div>
+      <div class="field"><label>Choose Message</label><select id="s-tpl" class="select">${opts}</select></div>
       <div class="field"><label>Target Chat ID (e.g. -1001234567890)</label><input id="s-chat" class="input mono" type="number" placeholder="-1001234567890" /></div>
       <div class="field"><label>Interval Minutes (for recurring) — OR leave empty for one-time</label><input id="s-int" class="input mono" type="number" min="1" placeholder="60" /></div>
       <div class="field"><label>One-Time Run At (YYYY-MM-DD HH:MM)</label><input id="s-run" class="input mono" placeholder="2026-12-01 18:30" /></div>
@@ -1052,14 +1372,14 @@
   }
 
   // =========================================================================
-  // TAB 4: TEMPLATES & AUTO-REPLIES
+  // TAB 4: MY MESSAGES & AUTO-REPLIES
   // =========================================================================
 
   async function renderTemplatesTab() {
     const sub = state.subTab.templates;
     $("app-root").innerHTML = `
       <div class="segmented">
-        <button class="seg-btn ${sub === "templates" ? "active" : ""}" data-sub="templates" type="button">Templates</button>
+        <button class="seg-btn ${sub === "templates" ? "active" : ""}" data-sub="templates" type="button">My Messages</button>
         <button class="seg-btn ${sub === "autoreplies" ? "active" : ""}" data-sub="autoreplies" type="button">Auto-Replies</button>
       </div>
       <div id="tpl-pane"><div class="skeleton" style="height:120px;"></div></div>`;
@@ -1087,14 +1407,14 @@
       $("tpl-pane").innerHTML = `
         <div class="card">
           <div class="card-header" style="margin-bottom:6px;">
-            <span style="font-weight:700;">Template Quota</span>
+            <span style="font-weight:700;">My Messages</span>
             <span class="mono">${list.length} / ${maxT}</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <button id="btn-new-tpl" class="btn btn-blue btn-full" style="margin-top:10px;" type="button">${I("plus", 16)} Create Template</button>
+          <button id="btn-new-tpl" class="btn btn-blue btn-full" style="margin-top:10px;" type="button">${I("plus", 16)} + Save New Message</button>
         </div>
         ${list.length === 0
-          ? `<div class="empty-state">No templates saved yet. Create one to power campaigns and auto-replies.</div>`
+          ? `<div class="empty-state">No saved messages yet. Tap <strong>+ Save New Message</strong> to save a post for Auto Post.</div>`
           : list.map((t) => `
               <div class="item-card">
                 <div class="item-top">
@@ -1106,18 +1426,18 @@
 
       $("btn-new-tpl").addEventListener("click", () => {
         openSheet(
-          "Create Message Template",
-          `<div class="field"><label>Message Text</label><textarea id="t-text" class="textarea" placeholder="Write your promo or auto-reply message..."></textarea></div>
-           <button id="t-save" class="btn btn-emerald btn-full" type="button">${I("check", 16)} Save Template</button>`,
+          "Save New Message",
+          `<div class="field"><label>Message Text</label><textarea id="t-text" class="textarea" placeholder="Write the message you want to post to groups..."></textarea></div>
+           <button id="t-save" class="btn btn-emerald btn-full" type="button">${I("check", 16)} Save Message</button>`,
           () => {
             $("t-save").addEventListener("click", async (e) => {
               const text = $("t-text").value.trim();
-              if (!text) return toast("Template text cannot be empty.", "error");
+              if (!text) return toast("Message text cannot be empty.", "error");
               e.currentTarget.disabled = true;
               try {
                 await api("/templates", { method: "POST", body: { text } });
                 closeSheet();
-                toast("Template saved!", "success");
+                toast("Message saved!", "success");
                 await loadAndRenderTemplates();
               } catch (err) {
                 toast(err.message, "error");
@@ -1133,7 +1453,7 @@
           btn.disabled = true;
           try {
             await api(`/templates/${btn.dataset.tdel}`, { method: "DELETE" });
-            toast("Template deleted", "success");
+            toast("Message deleted", "success");
             await loadAndRenderTemplates();
           } catch (err) {
             toast(err.message, "error");
@@ -1327,8 +1647,8 @@
           <div class="plan-price">৳${p.premium.price_bdt} BDT <span style="font-size:13px;color:var(--text-muted);font-weight:500;">/ $${p.premium.price_usd} USD · ${p.premium.duration_days}d</span></div>
           <ul class="plan-features">
             <li>${I("check", 14)} ${p.premium.max_accounts} Telegram Account</li>
-            <li>${I("check", 14)} Up to ${p.premium.max_templates} Saved Templates</li>
-            <li>${I("check", 14)} Up to ${p.premium.max_campaigns} Broadcast Campaigns</li>
+            <li>${I("check", 14)} Up to ${p.premium.max_templates} Saved Messages</li>
+            <li>${I("check", 14)} Up to ${p.premium.max_campaigns} Auto Posts</li>
             <li>${I("check", 14)} Scheduled Posts Unlocked</li>
           </ul>
           <button class="btn btn-blue btn-full" data-buy="premium" type="button">${I("wallet", 16)} Upgrade to Premium</button>
@@ -1342,7 +1662,7 @@
           <div class="plan-price">৳${p.ultra.price_bdt} BDT <span style="font-size:13px;color:var(--text-muted);font-weight:500;">/ $${p.ultra.price_usd} USD · ${p.ultra.duration_days}d</span></div>
           <ul class="plan-features">
             <li>${I("check", 14)} Up to ${p.ultra.max_accounts} Telegram Accounts</li>
-            <li>${I("check", 14)} Up to ${p.ultra.max_templates} Templates & ${p.ultra.max_campaigns} Campaigns</li>
+            <li>${I("check", 14)} Up to ${p.ultra.max_templates} Messages & ${p.ultra.max_campaigns} Auto Posts</li>
             <li>${I("check", 14)} Scheduled Posts + Full Auto-Replies Suite</li>
             <li>${I("check", 14)} Mention, Welcome, Offline & Keyword Bots</li>
           </ul>
@@ -1530,23 +1850,17 @@
 
   function renderAgentChatPane(data, logs) {
     const cfg = data.config || {};
-    if (!data.can_use_agent_task) {
-      $("agent-pane").innerHTML = `
-        <div class="lock-card">
-          <div class="lock-icon-wrap">${I("lock", 24)}</div>
-          <h3 style="margin:0 0 6px;font-size:16px;">AI Agent — Premium & Ultra Feature</h3>
-          <p style="margin:0 0 16px;color:var(--text-muted);font-size:13px;">Upgrade to Premium for AI Task Mode or Ultra Premium for Full Autonomous Inbox/Group Agent + Voice.</p>
-          <button id="btn-agent-upgrade" class="btn btn-blue" type="button">${I("crown", 16)} View Plans</button>
-        </div>`;
-      $("btn-agent-upgrade").addEventListener("click", () => { state.tab = "plans"; render(); });
-      return;
-    }
+    const isDemoMode = !data.is_active || !data.can_use_agent_task;
 
     const msgsHtml =
       state.agentMessages.length === 0
         ? `<div class="empty-state" style="padding:28px 10px;">
-             Ask <strong>${esc(cfg.agent_name || "Nexa Agent")}</strong> in Bangla or English.<br/>
-             <span style="font-size:12px;color:var(--text-dim);">e.g. "Check my health & campaigns", "Schedule a DM in 10 min", or "Show payment methods"</span>
+             Chat with <strong>${esc(cfg.agent_name || "Nexa Agent")}</strong> in Bangla, Banglish, or English.<br/>
+             <span style="font-size:12px;color:var(--text-dim);">${
+               isDemoMode
+                 ? `e.g. "NexaPilot কীভাবে কাজ করে?", "Show plans & bKash number", or "How do I start my 7-day Free Trial?"`
+                 : `e.g. "এই মেসেজটা বাই-সেল গ্রুপে পাঠাও", "Check my health & Auto Posts", or "Turn on group posting"`
+             }</span>
            </div>`
         : state.agentMessages
             .map((m) => {
@@ -1561,15 +1875,25 @@
             .join("");
 
     $("agent-pane").innerHTML = `
-      ${!cfg.enabled ? `<div class="card" style="border-color:rgba(245,158,11,0.38);padding:12px;margin-bottom:10px;font-size:12.5px;color:#FBBF24;">Agent Master Switch is OFF. Turn it ON in <strong>Persona & Rules</strong> to start chatting.</div>` : ""}
+      ${
+        isDemoMode
+          ? `<div class="demo-banner">
+               <div>
+                 <strong>Helper &amp; Demo Chat Mode</strong><br/>
+                 <span>Chat freely! ${!data.trial_claimed ? "Claim your 7-day Free Trial" : "Upgrade"} to unlock group Auto Posting.</span>
+               </div>
+               <button id="btn-agent-demo-upgrade" class="btn btn-blue btn-sm" type="button">${!data.trial_claimed ? "Free Trial" : "Plans"}</button>
+             </div>`
+          : ""
+      }
       <div class="card" style="padding:12px;">
         <div class="card-header" style="margin-bottom:8px;">
-          <span class="pill ${cfg.enabled ? "pill-emerald" : "pill-muted"}">${esc(cfg.agent_name || "Nexa Agent")} · ${cfg.enabled ? "ON" : "OFF"}</span>
+          <span class="pill ${isDemoMode ? "pill-blue" : "pill-emerald"}">${esc(cfg.agent_name || "Nexa Agent")} · ${isDemoMode ? "Helper Demo" : (data.effective_plan === "trial" ? "Trial Active" : "Ready")}</span>
           <button id="btn-agent-clear" class="btn btn-ghost btn-sm" type="button">${I("trash", 12)} Clear</button>
         </div>
         <div id="agent-feed" class="chat-feed">${msgsHtml}</div>
         <div class="chat-composer">
-          <input id="agent-input" class="input" placeholder="Give your AI Agent a task..." />
+          <input id="agent-input" class="input" placeholder="${isDemoMode ? "Ask anything about NexaPilot..." : "Tell your AI Agent what to do..."}" />
           <button id="agent-send" class="btn btn-blue btn-icon" type="button" aria-label="Send">${I("send", 16)}</button>
         </div>
       </div>
@@ -1589,6 +1913,19 @@
                 </div>`;
             })
             .join("")}`;
+
+    const demoBtn = $("btn-agent-demo-upgrade");
+    if (demoBtn) {
+      demoBtn.addEventListener("click", () => {
+        if (!data.trial_claimed) {
+          state.skipTrialGate = false;
+          render();
+        } else {
+          state.tab = "plans";
+          render();
+        }
+      });
+    }
 
     const feed = $("agent-feed");
     if (feed) feed.scrollTop = feed.scrollHeight;

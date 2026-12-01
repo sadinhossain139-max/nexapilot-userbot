@@ -466,13 +466,13 @@ class NexaPilotBot:
             style="primary",
         )
         tpl_btn = make_button(
-            "Templates",
+            "My Messages",
             "np:tpl",
             "templates" if is_active else "locked",
             style="primary",
         )
         cmp_btn = make_button(
-            "Campaigns",
+            "Auto Post",
             "np:cmp",
             "campaigns" if is_active else "locked",
             style="primary",
@@ -585,7 +585,8 @@ class NexaPilotBot:
             r.line(f"Welcome aboard, {first_name}!", icon="spark")
         r.line("Starter Access (Non-Premium Trial) includes:", icon="ok")
         r.line(f"• {trial_cfg['max_accounts']} Connected Account")
-        r.line(f"• Up to {trial_cfg['max_templates']} Templates & {trial_cfg['max_campaigns']} Campaign")
+        r.line(f"• Up to {trial_cfg['max_templates']} Saved Messages & {trial_cfg['max_campaigns']} Auto Post")
+        r.line("• AI Agent Helper & Group Auto-Posting Included")
         r.line("Locked during Free Trial:", icon="lock")
         r.line("• Scheduled Posts (Requires Premium / Ultra)")
         r.line("• Auto-Replies Suite (Requires Ultra Premium)")
@@ -753,11 +754,11 @@ class NexaPilotBot:
                 icon="connected" if live else "disconnected",
             )
             r.line(
-                f"Slots: {dash['slots_used']}/{max_acc} | Active Campaigns: {dash.get('running_campaigns', 0)}",
+                f"Slots: {dash['slots_used']}/{max_acc} | Active Auto Posts: {dash.get('running_campaigns', 0)}",
                 icon="stat",
             )
             r.line(
-                f"Templates: {dash.get('templates_count', 0)}/{ent['max_templates']} | Schedules: {dash.get('schedules_count', 0)}",
+                f"My Messages: {dash.get('templates_count', 0)}/{ent['max_templates']} | Schedules: {dash.get('schedules_count', 0)}",
                 icon="tpl",
             )
         else:
@@ -983,9 +984,9 @@ class NexaPilotBot:
                 existing_tpls = await self._get_cached_templates(owner_id, int(acc["telegram_user_id"]))
                 if len(existing_tpls) >= int(ent["max_templates"]):
                     r = RichText()
-                    r.line("Template Limit Reached", icon="lock")
-                    r.line(f"Your {ent['plan_name']} plan allows up to {ent['max_templates']} template(s).")
-                    r.line("Upgrade your plan to unlock more templates!")
+                    r.line("Saved Messages Limit Reached", icon="lock")
+                    r.line(f"Your {ent['plan_name']} plan allows up to {ent['max_templates']} saved message(s).")
+                    r.line("Upgrade your plan to save more messages!")
                     kb = InlineKeyboardMarkup(
                         [
                             [make_button("Upgrade Plan", "np:plans", "upgrade", style="success")],
@@ -996,9 +997,9 @@ class NexaPilotBot:
                     return
                 await self.cache.set_fsm(owner_id, {"flow": "tpl_new"})
                 r = RichText()
-                r.line("Create New Template", icon="tpl")
+                r.line("Save New Message", icon="tpl")
                 r.line("Send your message with any Telegram Premium Custom Emojis and formatting.")
-                r.line("NexaPilot will extract every custom_emoji_id automatically.")
+                r.line("NexaPilot saves it ready for Auto Post.")
                 await self.edit_ui(cq, r, self._cancel_kb("np:tpl"))
             elif data.startswith("np:tpl:prev:"):
                 await self._preview_template(cq, owner_id, data.split(":")[-1])
@@ -1456,12 +1457,12 @@ class NexaPilotBot:
         tpls = await self._get_cached_templates(owner_id, uid)
 
         r = RichText()
-        r.line(f"Your Templates ({len(tpls)})", icon="tpl")
+        r.line(f"My Messages ({len(tpls)})", icon="tpl")
         rows: list[list[InlineKeyboardButton]] = [
-            [make_button("New Template", "np:tpl:new", "create_new", style="success")]
+            [make_button("+ Save New Message", "np:tpl:new", "create_new", style="success")]
         ]
         if not tpls:
-            r.line("No templates yet. Tap 'New Template' to save one with Premium Custom Emojis.")
+            r.line("No saved messages yet. Tap '+ Save New Message' to save your first post.")
         else:
             for t in tpls[:10]:
                 ecnt = count_custom_emojis(t.get("entities_json"))
@@ -1507,7 +1508,7 @@ class NexaPilotBot:
         if not acc:
             return
         r = RichText()
-        r.line(f"Delete Template {tpl_id}?", icon="warn")
+        r.line(f"Delete Saved Message {tpl_id}?", icon="warn")
         r.line("This action cannot be undone.")
         kb = InlineKeyboardMarkup(
             [
@@ -1529,7 +1530,7 @@ class NexaPilotBot:
         await self.cache.invalidate_user_cache(owner_id, ("templates", "dashboard"))
         await self._view_templates_menu(cq, owner_id)
 
-    # -- Campaigns (Quick Controls + Refresh + 2-Step Delete) --
+    # -- Campaigns / Auto Post (Quick Controls + Refresh + 2-Step Delete) --
 
     async def _view_campaigns_menu(self, cq: CallbackQuery, owner_id: int) -> None:
         acc = await self._require_account(owner_id, cq=cq)
@@ -1539,15 +1540,16 @@ class NexaPilotBot:
         cmps = await self._get_cached_campaigns(owner_id, uid)
 
         r = RichText()
-        r.line(f"Your Campaigns ({len(cmps)})", icon="cmp")
+        r.line(f"Auto Posts ({len(cmps)})", icon="cmp")
+        r.line("1. Pick a message -> 2. Select groups -> 3. Tap Start")
         rows: list[list[InlineKeyboardButton]] = [
             [
-                make_button("New Campaign", "np:cmp:new", "create_new", style="success"),
+                make_button("+ New Auto Post", "np:cmp:new", "create_new", style="success"),
                 make_button("Scan Groups", "np:cmp:scan", "scan_groups", style="primary"),
             ]
         ]
         if not cmps:
-            r.line("No campaigns yet. Tap 'New Campaign' to launch one.")
+            r.line("No Auto Posts yet. Tap '+ New Auto Post' to start posting.")
         else:
             for c in cmps[:10]:
                 st = str(c["status"]).upper()
@@ -1596,10 +1598,10 @@ class NexaPilotBot:
 
         r = RichText()
         r.line(
-            f"Campaign {c['id']} — {c['name']}",
+            f"Auto Post {c['id']} — {c['name']}",
             icon="cmp_running" if st == "RUNNING" else "cmp_paused",
         )
-        r.line(f"Status: {st} | Template: {c['template_id']}")
+        r.line(f"Status: {st} | Message: {c['template_id']}")
         r.line(
             f"Mode: {c['target_mode']}"
             + (f" (Folder: {c['folder_name']})" if c.get("folder_name") else "")
@@ -1615,7 +1617,7 @@ class NexaPilotBot:
         elif st == "BLOCKED":
             ctrl_row.append(make_button("Unblock", f"np:cmp:unblock:{c['id']}", "unblock", style="success"))
         else:
-            ctrl_row.append(make_button("Launch / Resume", f"np:cmp:start:{c['id']}", "launch_resume", style="success"))
+            ctrl_row.append(make_button("Start Auto Post", f"np:cmp:start:{c['id']}", "launch_resume", style="success"))
             ctrl_row.append(make_button("Block", f"np:cmp:block:{c['id']}", "block", style="danger"))
 
         kb = InlineKeyboardMarkup(
@@ -1626,8 +1628,8 @@ class NexaPilotBot:
                     make_button("Rescan", f"np:cmp:rescan:{c['id']}", "rescan", style="primary"),
                     make_button("Refresh", f"np:cmp:view:{c['id']}", "refresh", style="primary"),
                 ],
-                [make_button("Delete Campaign", f"np:cmp:del:{c['id']}", "delete", style="danger")],
-                [make_button("Back to Campaigns", "np:cmp", "back", style="primary")],
+                [make_button("Delete Auto Post", f"np:cmp:del:{c['id']}", "delete", style="danger")],
+                [make_button("Back to Auto Posts", "np:cmp", "back", style="primary")],
             ]
         )
         await self.edit_ui(cq, r, kb)
@@ -1639,8 +1641,8 @@ class NexaPilotBot:
         if not acc:
             return
         r = RichText()
-        r.line(f"Delete Campaign {cmp_id}?", icon="warn")
-        r.line("This stops the campaign and permanently removes it.")
+        r.line(f"Delete Auto Post {cmp_id}?", icon="warn")
+        r.line("This stops the Auto Post and permanently removes it.")
         kb = InlineKeyboardMarkup(
             [
                 [
@@ -1752,7 +1754,7 @@ class NexaPilotBot:
             r.line(f"...and {len(matched) - 20} more.")
         kb = InlineKeyboardMarkup(
             [
-                [make_button("Create Campaign Now", "np:cmp:new", "create_new", style="success")],
+                [make_button("+ New Auto Post", "np:cmp:new", "create_new", style="success")],
                 [make_button("Back", "np:cmp", "back", style="primary")],
             ]
         )
@@ -1769,9 +1771,9 @@ class NexaPilotBot:
         existing_cmps = await self._get_cached_campaigns(owner_id, uid)
         if len(existing_cmps) >= int(ent["max_campaigns"]):
             r = RichText()
-            r.line("Campaign Limit Reached", icon="lock")
-            r.line(f"Your {ent['plan_name']} plan allows up to {ent['max_campaigns']} campaign(s).")
-            r.line("Upgrade your plan to run more campaigns simultaneously!")
+            r.line("Auto Post Limit Reached", icon="lock")
+            r.line(f"Your {ent['plan_name']} plan allows up to {ent['max_campaigns']} Auto Post(s).")
+            r.line("Upgrade your plan to run more Auto Posts simultaneously!")
             kb = InlineKeyboardMarkup(
                 [
                     [make_button("Upgrade Plan", "np:plans", "upgrade", style="success")],
@@ -1784,11 +1786,11 @@ class NexaPilotBot:
         tpls = await self._get_cached_templates(owner_id, uid)
         if not tpls:
             r = RichText()
-            r.line("Create a Template First", icon="warn")
-            r.line("You need at least 1 template before creating a campaign.")
+            r.line("Save a Message First", icon="warn")
+            r.line("You need at least 1 saved message before creating an Auto Post.")
             kb = InlineKeyboardMarkup(
                 [
-                    [make_button("Create Template", "np:tpl:new", "create_new", style="success")],
+                    [make_button("+ Save New Message", "np:tpl:new", "create_new", style="success")],
                     [make_button("Back", "np:cmp", "back", style="primary")],
                 ]
             )
@@ -1797,8 +1799,8 @@ class NexaPilotBot:
 
         await self.cache.set_fsm(owner_id, {"flow": "cmp_wiz", "step": "name", "data": {}})
         r = RichText()
-        r.line("New Campaign — Step 1/6", icon="cmp")
-        r.line("Send a name for this campaign (e.g. BuySell Promo 1):")
+        r.line("New Auto Post — Step 1/6", icon="cmp")
+        r.line("Send a short name for this Auto Post (e.g. Daily BuySell Post):")
         await self.edit_ui(cq, r, self._cancel_kb("np:cmp"))
 
     async def _wizard_pick_mode(
@@ -2463,7 +2465,7 @@ class NexaPilotBot:
         cids = extract_custom_emoji_ids(entities_json)
 
         r = RichText()
-        r.line(f"Template Saved: {tpl['id']}", icon="ok")
+        r.line(f"Message Saved: {tpl['id']}", icon="ok")
         r.line(f"Premium Custom Emojis Extracted: {len(cids)}", icon="spark")
         if cids:
             r.line(f"IDs: {', '.join(cids[:10])}")
@@ -2472,9 +2474,9 @@ class NexaPilotBot:
             r,
             InlineKeyboardMarkup(
                 [
-                    [make_button("Preview Template", f"np:tpl:prev:{tpl['id']}", "preview", style="primary")],
+                    [make_button("Preview Message", f"np:tpl:prev:{tpl['id']}", "preview", style="primary")],
                     [
-                        make_button("My Templates", "np:tpl", "templates", style="primary"),
+                        make_button("My Messages", "np:tpl", "templates", style="primary"),
                         make_button("Main Menu", "np:home", "home", style="primary"),
                     ],
                 ]
@@ -2867,12 +2869,12 @@ class NexaPilotBot:
             )
             await self.cache.invalidate_user_cache(owner_id, ("campaigns", "dashboard"))
             r = RichText()
-            r.line(f"Campaign Created: {cmp['id']}", icon="ok")
+            r.line(f"Auto Post Created: {cmp['id']}", icon="ok")
             r.line(f"Name: {cmp['name']} | Matched Groups: {len(matched)}")
             kb = InlineKeyboardMarkup(
                 [
-                    [make_button("Launch Now", f"np:cmp:start:{cmp['id']}", "launch_resume", style="success")],
-                    [make_button("Manage Campaign", f"np:cmp:view:{cmp['id']}", "manage", style="primary")],
+                    [make_button("Start Auto Post", f"np:cmp:start:{cmp['id']}", "launch_resume", style="success")],
+                    [make_button("Manage Auto Post", f"np:cmp:view:{cmp['id']}", "manage", style="primary")],
                 ]
             )
             await self.send_ui(chat_id, r, kb)
@@ -3234,8 +3236,10 @@ class NexaPilotBot:
         cfg = await self.agent_engine.get_config(owner_id)
         enabled = bool(cfg.get("enabled"))
         auto_on = bool(cfg.get("auto_reply_enabled"))
+        is_active = bool(ent.get("is_active"))
         can_task = bool(ent.get("can_use_agent_task"))
         can_auto = bool(ent.get("can_use_agent_autonomous"))
+        eff_plan = str(ent.get("effective_plan") or "none").lower()
 
         r = RichText()
         r.line(f"NexaPilot AI Agent — {cfg.get('agent_name') or 'Nexa Agent'}", icon="ai_agent")
@@ -3250,16 +3254,24 @@ class NexaPilotBot:
             f"Tone: {cfg.get('tone_style', 'professional')} | Lang: {cfg.get('response_language', 'auto')} | Voice: {'ON' if cfg.get('voice_reply_enabled') else 'OFF'}",
             icon="ai_voice",
         )
-        if not can_task:
-            r.line("Upgrade to Premium or Ultra to unlock AI Agent Task Mode.", icon="premium")
+        if not is_active:
+            r.line("Free Helper & Demo Chat Mode — chat freely or claim your 7-day Trial to run Auto Posts!", icon="spark")
+        elif eff_plan == "trial":
+            r.line("7-Day Free Trial Active — ask your Agent to post to your groups anytime!", icon="ok")
+
+        talk_label = (
+            "Talk to Agent (Free Demo & Helper)"
+            if not is_active
+            else ("Talk to Agent (Trial)" if eff_plan == "trial" else "Talk to Agent")
+        )
 
         rows: list[list[InlineKeyboardButton]] = [
             [
                 make_button(
-                    "Talk to Agent (Task Mode)",
+                    talk_label,
                     "np:agent:chat",
-                    "ai_chat" if can_task else "locked",
-                    style="success" if can_task else "primary",
+                    "ai_chat",
+                    style="success",
                 )
             ],
             [
@@ -3415,14 +3427,20 @@ class NexaPilotBot:
 
     async def _start_agent_chat(self, cq: CallbackQuery, owner_id: int) -> None:
         ent = await get_user_entitlement(self.db, self.cache, owner_id)
-        if not ent.get("can_use_agent_task"):
-            await self._show_upgrade_wall(cq, owner_id, "NexaPilot AI Agent", "premium")
+        if ent.get("is_banned"):
             return
         await self.cache.set_fsm(owner_id, {"flow": "agent_chat"}, ttl=1800)
+        is_active = bool(ent.get("is_active"))
         r = RichText()
-        r.line("AI Agent Chat Mode Active", icon="ai_agent")
+        r.line(
+            "AI Agent Chat Mode Active" if is_active else "AI Agent Demo & Helper Chat",
+            icon="ai_agent",
+        )
         r.line("==================================")
-        r.line("Type any task in Bangla or English (e.g. check health, list campaigns, schedule a DM, or get payment details).")
+        if is_active:
+            r.line("Type anything in Bangla, Banglish, or English (e.g. 'গ্রুপে পোস্ট করতে চাই', check health, or manage Auto Posts).")
+        else:
+            r.line("Ask any question about NexaPilot, plans, or how Auto Post works! Claim your 7-day Free Trial anytime to unlock group posting.")
         r.line("Tap Exit Agent Chat anytime to return to the menu.", icon="ai_shield")
         kb = InlineKeyboardMarkup(
             [[make_button("Exit Agent Chat", "np:agent:exit", "ai_exit", style="danger")]]

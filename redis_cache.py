@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -18,11 +19,14 @@ USER_CACHE_TTLS: dict[str, int] = {
     "settings": 180,
     "schedules": 120,
     "agent_config": 180,
+    "groups": 300,
 }
 
 FSM_TTL_SECONDS = 600
 AGENT_MEM_TTL_SECONDS = 1800
 AGENT_MEM_MAX_MESSAGES = 12
+GROUP_PHOTO_TTL_SECONDS = 3600
+GROUP_PHOTO_MAX_BYTES = 160_000
 
 
 class RedisCache:
@@ -141,6 +145,61 @@ class RedisCache:
             await self._client.delete(*keys)
         except Exception as exc:
             self._log_degraded_once("DELETE", exc)
+
+    # -- Group Profile Photo Cache (np:u:{user_id}:gphoto:{chat_id}, TTL 3600s) --
+
+    @staticmethod
+    def _group_photo_key(user_id: int, chat_id: int) -> str:
+        return f"np:u:{int(user_id)}:gphoto:{int(chat_id)}"
+
+    async def get_group_photo_bytes(self, user_id: int, chat_id: int) -> bytes | None:
+        key = self._group_photo_key(user_id, chat_id)
+        if self.is_connected and self._client is not None:
+            try:
+                raw = await self._client.get(key)
+                if raw:
+                    return base64.b64decode(raw)
+                return None
+            except Exception as exc:
+                self._log_degraded_once("GPHOTO_GET", exc)
+
+        mem = getattr(self, "_mem_group_photos", None)
+        if not mem:
+            return None
+        entry = mem.get(key)
+        if not entry:
+            return None
+        exp, data = entry
+        if time.monotonic() > exp:
+            mem.pop(key, None)
+            return None
+        return data
+
+    async def set_group_photo_bytes(
+        self,
+        user_id: int,
+        chat_id: int,
+        data: bytes,
+        ttl: int = GROUP_PHOTO_TTL_SECONDS,
+    ) -> None:
+        if not data or len(data) > GROUP_PHOTO_MAX_BYTES:
+            return
+        key = self._group_photo_key(user_id, chat_id)
+        if self.is_connected and self._client is not None:
+            try:
+                encoded = base64.b64encode(data).decode("ascii")
+                await self._client.set(key, encoded, ex=int(ttl))
+                return
+            except Exception as exc:
+                self._log_degraded_once("GPHOTO_SET", exc)
+
+        if not hasattr(self, "_mem_group_photos"):
+            self._mem_group_photos: dict[str, tuple[float, bytes]] = {}
+        # Cap in-memory fallback to 120 small thumbnails
+        if len(self._mem_group_photos) >= 120:
+            oldest_key = next(iter(self._mem_group_photos))
+            self._mem_group_photos.pop(oldest_key, None)
+        self._mem_group_photos[key] = (time.monotonic() + ttl, data)
 
     # -- Bot FSM Conversation State (Redis 600s TTL + In-Memory Fallback) --
 

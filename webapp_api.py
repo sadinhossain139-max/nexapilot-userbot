@@ -12,9 +12,10 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import parse_qsl
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from pyrogram import Client as UserClient
+from pyrogram.enums import ChatType
 from pyrogram.errors import (
     BadRequest,
     FloodPremiumWait,
@@ -216,6 +217,21 @@ async def get_verified_user(
     return user
 
 
+async def get_verified_user_media(
+    x_telegram_init_data: str = Header("", alias="X-Telegram-Init-Data"),
+    init_data: str = Query(""),
+) -> dict[str, Any]:
+    """Authenticate <img> thumbnail requests via X-Telegram-Init-Data header or init_data query param."""
+    bot_token = os.environ.get("BOT_TOKEN", "").strip()
+    if not bot_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="BOT_TOKEN is not configured on the server.",
+        )
+    raw = x_telegram_init_data or init_data
+    return verify_telegram_init_data(raw, bot_token)
+
+
 async def _require_entitlement(
     owner_id: int, feature: str | None = None
 ) -> dict[str, Any]:
@@ -284,14 +300,30 @@ class WebAppTemplateCreateReq(BaseModel):
 
 
 class WebAppCampaignCreateReq(BaseModel):
-    name: str = Field(..., min_length=2, max_length=60)
-    template_id: str = Field(..., min_length=4, max_length=20)
-    target_mode: str = Field("buysell")
+    name: str = Field("", max_length=60)
+    template_id: str | None = Field(None, max_length=20)
+    quick_message_text: str | None = Field(None, max_length=4096)
+    target_mode: str = Field("all_groups")
     folder_name: str | None = None
     keywords: list[str] = Field(default_factory=list)
-    max_groups: int = Field(20, ge=0)
-    delay_seconds: int = Field(15, ge=MIN_CAMPAIGN_DELAY_SECONDS, le=MAX_CAMPAIGN_DELAY_SECONDS)
-    repeat_interval_minutes: int = Field(60, ge=0)
+    selected_group_ids: list[int] = Field(default_factory=list)
+    manual_groups: list[str] = Field(default_factory=list)
+    max_groups: int = Field(0, ge=0)
+    delay_seconds: int = Field(30, ge=MIN_CAMPAIGN_DELAY_SECONDS, le=MAX_CAMPAIGN_DELAY_SECONDS)
+    repeat_interval_minutes: int = Field(15, ge=0)
+    auto_start: bool = Field(True)
+
+
+class WebAppCampaignUpdateReq(BaseModel):
+    name: str | None = Field(None, max_length=60)
+    template_id: str | None = Field(None, max_length=20)
+    quick_message_text: str | None = Field(None, max_length=4096)
+    target_mode: str | None = None
+    selected_group_ids: list[int] | None = None
+    manual_groups: list[str] | None = None
+    max_groups: int | None = Field(None, ge=0)
+    delay_seconds: int | None = Field(None, ge=MIN_CAMPAIGN_DELAY_SECONDS, le=MAX_CAMPAIGN_DELAY_SECONDS)
+    repeat_interval_minutes: int | None = Field(None, ge=0)
 
 
 class WebAppAutoSettingsReq(BaseModel):
@@ -705,6 +737,113 @@ async def webapp_account_logout(
     }
 
 
+async def _fetch_owner_groups(
+    owner_id: int, uid: int, *, refresh: bool = False
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch all joined groups & supergroups for the owner's active Kurigram client with Redis cache (TTL 300s)."""
+    _, cache, manager, _ = _get_runtime()
+    if not refresh and cache is not None:
+        cached = await cache.get_user_cache(owner_id, "groups")
+        if isinstance(cached, list):
+            return cached, True
+
+    uclient = manager.active_clients.get(uid)
+    if uclient is None:
+        return [], False
+
+    groups: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    async for dialog in uclient.get_dialogs():
+        chat = getattr(dialog, "chat", None)
+        if chat is None or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+            continue
+        cid = int(chat.id)
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        title = (getattr(chat, "title", None) or "Untitled Group").strip()
+        username = getattr(chat, "username", None)
+        members_count = getattr(chat, "members_count", None)
+        has_photo = bool(getattr(chat, "photo", None))
+        groups.append(
+            {
+                "index": len(groups) + 1,
+                "chat_id": cid,
+                "title": title,
+                "username": username,
+                "members_count": members_count,
+                "has_photo": has_photo,
+                "photo_url": f"/api/webapp/account/group-photo/{cid}",
+            }
+        )
+
+    if cache is not None:
+        await cache.set_user_cache(owner_id, "groups", groups, ttl=300)
+    return groups, False
+
+
+@router.get("/account/groups")
+async def webapp_account_groups(
+    refresh: bool = Query(False),
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    owner_id = user["owner_user_id"]
+    acc = await _require_owned_account(owner_id)
+    uid = int(acc["telegram_user_id"])
+    groups, from_cache = await _fetch_owner_groups(owner_id, uid, refresh=refresh)
+    return {"groups": groups, "total": len(groups), "cached": from_cache}
+
+
+@router.get("/account/group-photo/{chat_id}")
+async def webapp_account_group_photo(
+    chat_id: int,
+    user: dict[str, Any] = Depends(get_verified_user_media),
+) -> Response:
+    _, cache, manager, _ = _get_runtime()
+    owner_id = user["owner_user_id"]
+
+    if cache is not None:
+        cached_bytes = await cache.get_group_photo_bytes(owner_id, chat_id)
+        if cached_bytes:
+            return Response(
+                content=cached_bytes,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
+
+    acc = await _require_owned_account(owner_id)
+    uid = int(acc["telegram_user_id"])
+    uclient = manager.active_clients.get(uid)
+    if uclient is None:
+        raise HTTPException(status_code=404, detail="Account offline.")
+
+    try:
+        chat = await uclient.get_chat(chat_id)
+        photo = getattr(chat, "photo", None)
+        small_file_id = getattr(photo, "small_file_id", None) if photo else None
+        if not small_file_id:
+            raise HTTPException(status_code=404, detail="No group photo.")
+        buf = await uclient.download_media(small_file_id, in_memory=True)
+        if buf is None:
+            raise HTTPException(status_code=404, detail="Photo unavailable.")
+        img_bytes = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+        if not img_bytes:
+            raise HTTPException(status_code=404, detail="Empty photo.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.debug("Group photo fetch skipped for chat=%s: %s", chat_id, exc)
+        raise HTTPException(status_code=404, detail="Photo unavailable.") from exc
+
+    if cache is not None:
+        await cache.set_group_photo_bytes(owner_id, chat_id, img_bytes, ttl=3600)
+    return Response(
+        content=img_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Templates CRUD
 # ---------------------------------------------------------------------------
@@ -790,6 +929,81 @@ async def webapp_list_campaigns(
     return {"campaigns": rows, "max_campaigns": ent["max_campaigns"]}
 
 
+async def _resolve_campaign_groups(
+    owner_id: int,
+    uid: int,
+    *,
+    mode: str,
+    folder_name: str | None = None,
+    keywords: list[str] | None = None,
+    selected_group_ids: list[int] | None = None,
+    manual_groups: list[str] | None = None,
+    max_groups: int = 0,
+) -> list[dict[str, Any]]:
+    _, _, manager, _ = _get_runtime()
+    uclient = manager.active_clients.get(uid)
+    matched: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(cid: int, title: str, username: str | None) -> None:
+        if cid in seen_ids:
+            return
+        seen_ids.add(cid)
+        matched.append(
+            {
+                "chat_id": cid,
+                "title": title or "Untitled Group",
+                "username": username,
+                "is_private": not bool(username),
+            }
+        )
+
+    if mode == "selected" or selected_group_ids:
+        want_ids = {int(g) for g in (selected_group_ids or [])}
+        all_groups, _ = await _fetch_owner_groups(owner_id, uid, refresh=False)
+        by_id = {int(g["chat_id"]): g for g in all_groups}
+        for gid in want_ids:
+            g = by_id.get(gid)
+            if g:
+                _add(gid, str(g.get("title") or "Untitled Group"), g.get("username"))
+            elif uclient is not None:
+                try:
+                    chat = await uclient.get_chat(gid)
+                    _add(int(chat.id), (getattr(chat, "title", None) or "Untitled Group").strip(), getattr(chat, "username", None))
+                except Exception:
+                    pass
+    elif mode == "all_groups":
+        all_groups, _ = await _fetch_owner_groups(owner_id, uid, refresh=False)
+        for g in all_groups:
+            _add(int(g["chat_id"]), str(g.get("title") or "Untitled Group"), g.get("username"))
+    elif uclient is not None and mode in VALID_CAMPAIGN_MODES:
+        discovered = await manager._discover_groups(
+            uclient, mode, folder_name, keywords or [], max_groups
+        )
+        for g in discovered:
+            _add(int(g["chat_id"]), str(g.get("title") or "Untitled Group"), g.get("username"))
+
+    # Resolve any manually pasted @usernames or chat IDs
+    if manual_groups and uclient is not None:
+        for raw_ref in manual_groups[:40]:
+            ref = str(raw_ref or "").strip()
+            if not ref:
+                continue
+            target: int | str = int(ref) if ref.lstrip("-").isdigit() else ref.removeprefix("https://t.me/").removeprefix("http://t.me/").removeprefix("t.me/").lstrip("@").strip("/")
+            if not target:
+                continue
+            try:
+                chat = await uclient.get_chat(target)
+                if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                    _add(int(chat.id), (getattr(chat, "title", None) or str(ref)).strip(), getattr(chat, "username", None))
+            except Exception:
+                continue
+
+    if max_groups and max_groups > 0:
+        return matched[:max_groups]
+    return matched
+
+
 @router.post("/campaigns")
 async def webapp_create_campaign(
     payload: WebAppCampaignCreateReq,
@@ -807,32 +1021,60 @@ async def webapp_create_campaign(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
                 "code": "LIMIT_REACHED",
-                "message": f"Campaign limit reached ({len(existing)}/{ent['max_campaigns']}). Upgrade to run more.",
+                "message": f"Auto Post limit reached ({len(existing)}/{ent['max_campaigns']}). Upgrade to run more.",
                 "required_plan": "premium",
             },
         )
 
     mode = payload.target_mode.strip().lower()
-    if mode not in VALID_CAMPAIGN_MODES:
+    if mode not in VALID_CAMPAIGN_MODES and mode not in ("all_groups", "selected"):
         raise HTTPException(status_code=400, detail="Invalid target_mode.")
 
-    tpl = await db.get_template(uid, payload.template_id)
-    if not tpl:
-        raise HTTPException(status_code=404, detail=f"Template {payload.template_id} not found.")
+    tpl_id = (payload.template_id or "").strip()
+    quick_text = (payload.quick_message_text or "").strip()
+    if quick_text:
+        existing_tpls = await db.list_templates(uid)
+        if len(existing_tpls) >= int(ent["max_templates"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "LIMIT_REACHED",
+                    "message": f"Saved Messages limit reached ({len(existing_tpls)}/{ent['max_templates']}). Pick an existing saved message or upgrade.",
+                    "required_plan": "premium",
+                },
+            )
+        tpl = await db.create_template(uid, quick_text, [])
+        manager._template_cache.setdefault(uid, {})[tpl["id"]] = tpl
+        tpl_id = tpl["id"]
+    else:
+        tpl = await db.get_template(uid, tpl_id) if tpl_id else None
+        if not tpl:
+            raise HTTPException(status_code=404, detail="Please pick a saved message or write a new message.")
 
-    uclient = manager.active_clients.get(uid)
-    matched = (
-        await manager._discover_groups(
-            uclient, mode, payload.folder_name, payload.keywords, payload.max_groups
-        )
-        if uclient
-        else []
+    matched = await _resolve_campaign_groups(
+        owner_id,
+        uid,
+        mode=mode,
+        folder_name=payload.folder_name,
+        keywords=payload.keywords,
+        selected_group_ids=payload.selected_group_ids,
+        manual_groups=payload.manual_groups,
+        max_groups=payload.max_groups,
     )
+    if not matched:
+        raise HTTPException(
+            status_code=400,
+            detail="No groups selected or found. Make sure your account is connected and has joined groups.",
+        )
+
+    auto_name = payload.name.strip() or f"Auto Post ({len(matched)} groups)"
+    db_mode = mode if mode in VALID_CAMPAIGN_MODES else "keywords"
+
     cmp = await db.create_campaign(
         telegram_user_id=uid,
-        name=payload.name.strip(),
+        name=auto_name[:60],
         template_id=tpl["id"],
-        target_mode=mode,
+        target_mode=db_mode,
         folder_name=payload.folder_name,
         keywords=payload.keywords,
         max_groups=payload.max_groups,
@@ -840,9 +1082,85 @@ async def webapp_create_campaign(
         repeat_interval_minutes=payload.repeat_interval_minutes,
         target_groups=matched,
     )
+    if payload.auto_start and matched:
+        await db.update_campaign(cmp["id"], {"status": "running"}, uid)
+        manager._spawn_campaign_task(cmp["id"], uid)
+        cmp = await db.get_campaign(cmp["id"], uid) or cmp
+
     if cache is not None:
-        await cache.invalidate_user_cache(owner_id, ("campaigns", "dashboard"))
+        await cache.invalidate_user_cache(owner_id, ("campaigns", "templates", "dashboard"))
     return {"campaign": cmp}
+
+
+@router.put("/campaigns/{cmp_id}")
+async def webapp_update_campaign(
+    cmp_id: str,
+    payload: WebAppCampaignUpdateReq,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    db, cache, manager, _ = _get_runtime()
+    owner_id = user["owner_user_id"]
+    ent = await _require_entitlement(owner_id, "campaigns")
+    acc = await _require_owned_account(owner_id)
+    uid = int(acc["telegram_user_id"])
+
+    existing = await db.get_campaign(cmp_id, uid)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Auto Post {cmp_id} not found.")
+
+    updates: dict[str, Any] = {}
+    if payload.name is not None and payload.name.strip():
+        updates["name"] = payload.name.strip()[:60]
+
+    quick_text = (payload.quick_message_text or "").strip()
+    if quick_text:
+        existing_tpls = await db.list_templates(uid)
+        if len(existing_tpls) >= int(ent["max_templates"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "LIMIT_REACHED",
+                    "message": f"Saved Messages limit reached ({len(existing_tpls)}/{ent['max_templates']}).",
+                    "required_plan": "premium",
+                },
+            )
+        tpl = await db.create_template(uid, quick_text, [])
+        manager._template_cache.setdefault(uid, {})[tpl["id"]] = tpl
+        updates["template_id"] = tpl["id"]
+    elif payload.template_id:
+        tpl = await db.get_template(uid, payload.template_id)
+        if not tpl:
+            raise HTTPException(status_code=404, detail="Selected message not found.")
+        updates["template_id"] = tpl["id"]
+
+    if payload.target_mode is not None or payload.selected_group_ids is not None or payload.manual_groups is not None:
+        mode = (payload.target_mode or "selected").strip().lower()
+        matched = await _resolve_campaign_groups(
+            owner_id,
+            uid,
+            mode=mode,
+            selected_group_ids=payload.selected_group_ids,
+            manual_groups=payload.manual_groups,
+            max_groups=payload.max_groups if payload.max_groups is not None else int(existing.get("max_groups") or 0),
+        )
+        if not matched:
+            raise HTTPException(status_code=400, detail="Select at least 1 group.")
+        updates["target_groups"] = matched
+        updates["target_mode"] = mode if mode in VALID_CAMPAIGN_MODES else "keywords"
+
+    if payload.max_groups is not None:
+        updates["max_groups"] = payload.max_groups
+    if payload.delay_seconds is not None:
+        updates["delay_seconds"] = payload.delay_seconds
+    if payload.repeat_interval_minutes is not None:
+        updates["repeat_interval_minutes"] = payload.repeat_interval_minutes
+
+    if updates:
+        await db.update_campaign(cmp_id, updates, uid)
+    if cache is not None:
+        await cache.invalidate_user_cache(owner_id, ("campaigns", "templates", "dashboard"))
+    updated = await db.get_campaign(cmp_id, uid)
+    return {"campaign": updated}
 
 
 @router.post("/campaigns/{cmp_id}/{action}")
@@ -1309,8 +1627,12 @@ async def webapp_get_agent_config(
     return {
         "config": cfg,
         "permissions_meta": AGENT_PERMISSION_META,
+        "can_use_agent_chat": bool(ent.get("can_use_agent_chat", True)),
         "can_use_agent_task": bool(ent.get("can_use_agent_task")),
         "can_use_agent_autonomous": bool(ent.get("can_use_agent_autonomous")),
+        "is_active": bool(ent.get("is_active")),
+        "effective_plan": ent.get("effective_plan"),
+        "trial_claimed": bool(ent.get("trial_claimed", False)),
         "proxy_count": len(eng.proxy_pool.nodes),
     }
 
@@ -1351,10 +1673,10 @@ async def webapp_agent_chat(
         trigger_source="miniapp_chat",
         chat_key="miniapp",
     )
-    if not res.get("ok") and res.get("error") == "FEATURE_LOCKED":
+    if not res.get("ok") and res.get("error") == "BANNED":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "FEATURE_LOCKED", "message": res["reply"], "required_plan": "premium"},
+            detail={"code": "BANNED", "message": res["reply"]},
         )
     return res
 

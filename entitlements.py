@@ -50,6 +50,7 @@ def _build_admin_unlimited_entitlement(
         "max_campaigns": 9999,
         "can_use_schedules": True,
         "can_use_auto_replies": True,
+        "can_use_agent_chat": True,
         "can_use_agent_task": True,
         "can_use_agent_autonomous": True,
         "can_use_voice_agent": True,
@@ -138,6 +139,7 @@ def compute_entitlement_from_user(
             "max_campaigns": 0,
             "can_use_schedules": False,
             "can_use_auto_replies": False,
+            "can_use_agent_chat": True,
             "can_use_agent_task": False,
             "can_use_agent_autonomous": False,
             "can_use_voice_agent": False,
@@ -198,6 +200,7 @@ def compute_entitlement_from_user(
             "max_campaigns": 9999,
             "can_use_schedules": True,
             "can_use_auto_replies": True,
+            "can_use_agent_chat": True,
             "can_use_agent_task": True,
             "can_use_agent_autonomous": True,
             "can_use_voice_agent": True,
@@ -210,8 +213,9 @@ def compute_entitlement_from_user(
     prem_agent = bool(settings.get("PREMIUM_ALLOW_AGENT", True)) if settings else True
     ultra_voice = bool(settings.get("ULTRA_ALLOW_VOICE_AGENT", True)) if settings else True
 
+    can_agent_chat = not is_banned
     can_agent_task = is_active and (
-        effective == "ultra" or (effective == "premium" and prem_agent)
+        effective in ("trial", "ultra") or (effective == "premium" and prem_agent)
     )
     can_agent_auto = is_active and effective == "ultra"
     can_voice = is_active and effective == "ultra" and ultra_voice
@@ -239,6 +243,7 @@ def compute_entitlement_from_user(
         "max_campaigns": int(cfg["max_campaigns"]),
         "can_use_schedules": bool(cfg["can_use_schedules"]) if is_active else False,
         "can_use_auto_replies": bool(cfg["can_use_auto_replies"]) if is_active else False,
+        "can_use_agent_chat": can_agent_chat,
         "can_use_agent_task": can_agent_task,
         "can_use_agent_autonomous": can_agent_auto,
         "can_use_voice_agent": can_voice,
@@ -288,12 +293,17 @@ async def is_user_plan_active(
     """
     Fast check used by both bot UI and Kurigram backend workers.
     - Admins ALWAYS return True (UNLIMITED).
-    - Banned or expired users ALWAYS return False.
+    - Banned users ALWAYS return False.
+    - feature='agent_chat' allows free Helper & Demo Chat even when no plan is active.
     """
     ent = await get_user_entitlement(db, cache, owner_user_id)
     if ent.get("is_admin"):
         return True
-    if ent.get("is_banned") or not ent.get("is_active"):
+    if ent.get("is_banned"):
+        return False
+    if feature == "agent_chat":
+        return bool(ent.get("can_use_agent_chat", True))
+    if not ent.get("is_active"):
         return False
     if feature == "schedules":
         return bool(ent.get("can_use_schedules"))
