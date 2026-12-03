@@ -19,6 +19,7 @@ USER_CACHE_TTLS: dict[str, int] = {
     "settings": 180,
     "schedules": 120,
     "agent_config": 180,
+    "agent_jobs": 120,
     "groups": 300,
 }
 

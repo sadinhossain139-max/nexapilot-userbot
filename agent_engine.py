@@ -553,8 +553,9 @@ OWNER_TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "source_chat": {"type": "string", "description": "Source chat ID or @username."},
-                    "message_id": {"type": "integer", "description": "Message ID to deliver to the owner."},
+                    "post_link": {"type": "string", "description": "Optional Telegram post URL (e.g. https://t.me/Channel/17 or https://t.me/c/123456/17). Auto-extracts source_chat and message_id."},
+                    "source_chat": {"type": "string", "description": "Source chat ID, @username, or t.me post link."},
+                    "message_id": {"type": "integer", "description": "Message ID to deliver (optional if post_link/source_chat already includes message ID)."},
                     "note": {"type": "string", "description": "Optional note/context to include with the delivered media."},
                     "method": {
                         "type": "string",
@@ -562,7 +563,6 @@ OWNER_TOOLS: list[dict[str, Any]] = [
                         "description": "Delivery method: 'auto' or 'bot_chat' (default, sends directly into NexaPilot Bot chat), or 'forward_direct' (tries userbot forward with automatic bot_chat fallback).",
                     },
                 },
-                "required": ["source_chat", "message_id"],
             },
         },
     },
@@ -724,16 +724,90 @@ OWNER_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "copy_or_forward_message",
-            "description": "Copy (without forward header when hide_sender=true) or forward a message from one chat to another (enforces target chat send permission).",
+            "description": "Forward (default hide_sender=false, preserves channel header/media/buttons) or copy (hide_sender=true) a message from a post_link (e.g. https://t.me/Channel/17) or from_chat+message_id to one or more destination chats.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "from_chat": {"type": "string", "description": "Source chat ID or @username."},
-                    "message_id": {"type": "integer", "description": "Message ID to copy or forward."},
-                    "to_chat": {"type": "string", "description": "Destination chat ID or @username."},
-                    "hide_sender": {"type": "boolean", "description": "If true, uses copy_message to hide original sender (default false)."},
+                    "post_link": {"type": "string", "description": "Telegram post URL (e.g. https://t.me/TaskMineOfficial/17 or https://t.me/c/123456/17). Auto-extracts from_chat and message_id."},
+                    "from_chat": {"type": "string", "description": "Source chat ID, @username, or t.me post link."},
+                    "message_id": {"type": "integer", "description": "Message ID to forward or copy (optional if post_link is provided)."},
+                    "to_chat": {"type": "string", "description": "Single destination chat ID or @username."},
+                    "to_chats": {"type": "array", "items": {"type": "string"}, "description": "Optional list of multiple destination chats."},
+                    "hide_sender": {"type": "boolean", "description": "If true, copies without forward header. Default false (true native Telegram forward)."},
                 },
-                "required": ["from_chat", "message_id", "to_chat"],
+            },
+        },
+    },
+    # --- Universal Agent Recurring & Scheduled Automation Engine (Owner Mode ONLY) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "create_scheduled_job",
+            "description": "Schedule ANY recurring (interval/daily) or one-time (once) automation job. Use execution_mode='direct_tool' for deterministic zero-token tasks (forwarding posts, group/channel/DM posts, bot clicks, reactions) or 'ai_task' for intelligent AI routines.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short human-friendly label (e.g. 'Forward TaskMine #17 -> KismetGiftChat')."},
+                    "execution_mode": {
+                        "type": "string",
+                        "enum": ["direct_tool", "ai_task"],
+                        "description": "'direct_tool' (zero-token deterministic tool execution) or 'ai_task' (runs AI agent prompt each tick).",
+                    },
+                    "schedule_type": {
+                        "type": "string",
+                        "enum": ["interval", "once", "daily"],
+                        "description": "'interval' (every N minutes), 'once' (one-time delayed/scheduled), or 'daily' (daily at HH:MM).",
+                    },
+                    "interval_minutes": {"type": "integer", "description": "Repeat interval in minutes (for schedule_type='interval', e.g. 10)."},
+                    "delay_minutes": {"type": "integer", "description": "Minutes from now to run (for schedule_type='once')."},
+                    "run_at_iso": {"type": "string", "description": "ISO-8601 timestamp (optional alternative to delay_minutes for schedule_type='once')."},
+                    "daily_time": {"type": "string", "description": "24h HH:MM time in timezone (for schedule_type='daily', e.g. '22:00')."},
+                    "timezone": {"type": "string", "description": "IANA timezone (default 'Asia/Dhaka')."},
+                    "start_immediately": {"type": "boolean", "description": "For 'interval': default false (waits one full interval first, e.g. when user says 'not now'). Set true only if user wants an immediate first run too."},
+                    "initial_delay_minutes": {"type": "integer", "description": "Optional override in minutes before the first run fires."},
+                    "max_runs": {"type": "integer", "description": "Optional max executions before auto-completing."},
+                    "tool_name": {"type": "string", "description": "For direct_tool: e.g. 'copy_or_forward_message', 'send_group_message', 'send_private_message', 'post_channel_message', 'send_media_message', 'start_or_message_bot', 'click_inline_button', 'react_to_message'."},
+                    "tool_args": {"type": "object", "description": "For direct_tool: JSON arguments for tool_name (e.g. {'post_link': 'https://t.me/TaskMineOfficial/17', 'to_chat': 'KismetGiftChat', 'hide_sender': false})."},
+                    "ai_instruction": {"type": "string", "description": "For ai_task: instruction prompt executed on every tick."},
+                    "notify_owner": {"type": "boolean", "description": "If true, sends a brief completion notice after each run (default false for interval direct_tool, true for ai_task/once)."},
+                },
+                "required": ["title", "execution_mode", "schedule_type"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_scheduled_jobs",
+            "description": "List all of the owner's Universal Agent Scheduled Jobs with IDs, schedules, run counts, next run time, and status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "active", "paused", "completed", "stopped"],
+                        "description": "Filter by status (default 'all').",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_scheduled_job",
+            "description": "Pause, resume, delete, or immediately trigger ('run_now') an existing scheduled agent job by job_id (e.g. JOB-A1B2C3).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "Job ID (e.g. JOB-A1B2C3)."},
+                    "action": {
+                        "type": "string",
+                        "enum": ["pause", "resume", "delete", "run_now"],
+                        "description": "Control action to perform.",
+                    },
+                },
+                "required": ["job_id", "action"],
             },
         },
     },
@@ -1010,6 +1084,17 @@ _CORE_OWNER_TOOL_NAMES: tuple[str, ...] = (
 )
 
 _TOOL_INTENT_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # Universal Recurring & Scheduled Automation Engine (high priority so it's never truncated)
+    (
+        (
+            "every", "minute", "minutes", "min", "hour", "hours", "daily", "repeat", "routine",
+            "job", "jobs", "schedule", "scheduled", "later", "not now", "after", "forward",
+            "t.me/", "pause", "resume", "stop", "delete", "run now",
+            "প্রতি", "মিনিট", "ঘন্টা", "ঘণ্টা", "পরপর", "রোজ", "প্রতিদিন", "শিডিউল", "রুটিন",
+            "ফরোয়ার্ড", "ফরওয়ার্ড", "এখন না", "পরে", "বন্ধ", "চালু",
+        ),
+        ("create_scheduled_job", "list_scheduled_jobs", "manage_scheduled_job", "copy_or_forward_message"),
+    ),
     # Bot testing & buttons
     (
         ("bot", "button", "click", "start", "/start", "menu", "test", "inline", "reply", "বট", "বাটন", "ক্লিক"),
@@ -1017,7 +1102,7 @@ _TOOL_INTENT_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     ),
     # Vision, photos, media, URL download, forwarding to owner
     (
-        ("photo", "image", "pic", "picture", "screenshot", "captcha", "code", "ocr", "vision", "see", "look", "forward", "deliver", "send me", "download", "http://", "https://", "url", "link", "file", "video", "document", "media", "ছবি", "ফটো", "ভিডিও", "ফাইল", "পাঠাও", "দেখো", "ফরোয়ার্ড"),
+        ("photo", "image", "pic", "picture", "screenshot", "captcha", "code", "ocr", "vision", "see", "look", "forward", "deliver", "send me", "download", "http://", "https://", "url", "link", "file", "video", "document", "media", "ছবি", "ফটো", "ভিডিও", "ফাইল", "পাঠাও", "দেখো", "ফরোয়ার্ড", "ফরওয়ার্ড"),
         ("inspect_chat_image", "inspect_local_image", "deliver_message_to_owner", "download_file_from_url", "send_media_message", "update_profile_photo", "copy_or_forward_message"),
     ),
     # Profile editing
@@ -1075,7 +1160,7 @@ def _select_tools_for_turn(
 
     # If user sent a generic/short message with no specific keyword match, add common helpers
     if len(chosen) <= len(_CORE_OWNER_TOOL_NAMES) + 1:
-        for n in ("list_templates", "list_campaigns", "create_campaign", "start_or_message_bot", "deliver_message_to_owner", "get_plans_and_payment_methods"):
+        for n in ("create_scheduled_job", "list_scheduled_jobs", "list_templates", "list_campaigns", "start_or_message_bot", "deliver_message_to_owner", "get_plans_and_payment_methods"):
             _add(n)
 
     return [COMPACT_OWNER_TOOLS_BY_NAME[n] for n in chosen if n in COMPACT_OWNER_TOOLS_BY_NAME]
@@ -1090,16 +1175,68 @@ AGENT_TOOLS = OWNER_TOOLS
 # ---------------------------------------------------------------------------
 
 
+def parse_telegram_post_link(
+    link_or_chat: Any, message_id: Any = None
+) -> tuple[int | str | None, int | None]:
+    """
+    Parse any Telegram post link or chat reference into `(source_chat, message_id)`.
+    Supports:
+    - Public post URLs: https://t.me/TaskMineOfficial/17 -> ("TaskMineOfficial", 17)
+    - Topic/thread URLs: https://t.me/GroupName/45/120 -> ("GroupName", 120)
+    - Private supergroup/channel URLs: https://t.me/c/1234567890/17 -> (-1001234567890, 17)
+    - Private topic URLs: https://t.me/c/1234567890/45/120 -> (-1001234567890, 120)
+    - Plain @username / username / numeric chat_id + optional message_id
+    """
+    parsed_mid: int | None = None
+    if message_id is not None and str(message_id).strip() != "":
+        try:
+            parsed_mid = int(str(message_id).strip())
+        except (TypeError, ValueError):
+            parsed_mid = None
+
+    raw = str(link_or_chat or "").strip()
+    if not raw:
+        return None, parsed_mid
+
+    # Strip query string / fragment (e.g. ?single, ?comment=5)
+    clean = raw.split("?", 1)[0].split("#", 1)[0].strip().rstrip("/")
+    low = clean.lower()
+
+    url_tail: str | None = None
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "http://telegram.me/", "telegram.me/"):
+        if low.startswith(prefix):
+            url_tail = clean[len(prefix):].strip("/")
+            break
+
+    if url_tail:
+        parts = [p for p in url_tail.split("/") if p]
+        # Private channel/supergroup: t.me/c/<internal_id>/<msg_id> or t.me/c/<internal_id>/<topic>/<msg_id>
+        if len(parts) >= 2 and parts[0].lower() == "c" and parts[1].isdigit():
+            chat_id = int(f"-100{parts[1]}")
+            if len(parts) >= 3 and parts[-1].isdigit():
+                return chat_id, int(parts[-1])
+            return chat_id, parsed_mid
+        # Public channel/group: t.me/<username>/<msg_id> or t.me/<username>/<topic>/<msg_id>
+        if len(parts) >= 2 and not parts[0].startswith("+") and parts[0].lower() != "joinchat":
+            username = parts[0].lstrip("@")
+            if parts[-1].isdigit():
+                return username, int(parts[-1])
+            return username, parsed_mid
+        # Plain t.me/<username>
+        if len(parts) == 1 and not parts[0].startswith("+"):
+            return parts[0].lstrip("@"), parsed_mid
+
+    # Plain numeric chat_id or @username
+    if clean.lstrip("-").isdigit():
+        return int(clean), parsed_mid
+    return clean, parsed_mid
+
+
 def _parse_chat_target(raw: Any) -> int | str:
-    s = str(raw or "").strip()
-    if s.lstrip("-").isdigit():
-        return int(s)
-    # Normalize public t.me/username links to username when not an invite link
-    if s.startswith(("https://t.me/", "http://t.me/", "t.me/")):
-        tail = s.split("t.me/", 1)[1].strip("/")
-        if tail and not tail.startswith("+") and not tail.startswith("joinchat/") and "/" not in tail:
-            return tail
-    return s
+    chat, _ = parse_telegram_post_link(raw)
+    if chat is not None:
+        return chat
+    return str(raw or "").strip()
 
 
 def _normalize_excluded_chats(raw: Any) -> list[str]:
@@ -1376,11 +1513,15 @@ class NexaAgentEngine:
         self.manager = manager
         self.proxy_pool = proxy_pool
         self.bot = bot
+        self.agent_scheduler: Any = None
         # Connected account identity cache: telegram_user_id -> (expires_mono, identity_dict)
         self._identity_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 
     def set_bot(self, bot: Any) -> None:
         self.bot = bot
+
+    def set_agent_scheduler(self, agent_scheduler: Any) -> None:
+        self.agent_scheduler = agent_scheduler
 
     # -- Connected Account Real Identity Cache (prevents name hallucination) --
 
@@ -1584,6 +1725,15 @@ class NexaAgentEngine:
                     "  2. Step 2 (Verify & Act): If Vision gives a clear, confident reading, try it once and check the resulting response.",
                     "  3. Step 3 (Smart Backup to Owner): If Vision fails, says the image is unreadable/unclear, OR the submitted answer is rejected (e.g. wrong code / error), IMMEDIATELY call deliver_message_to_owner(source_chat, message_id, note=...) so the actual photo lands right inside the owner's NexaPilot Bot chat, and politely ask the owner to check the image and reply!",
                     "  4. Whenever the owner explicitly asks to forward/send a photo, file, or message to them, ALWAYS call deliver_message_to_owner immediately instead of only copying text.",
+                    "",
+                    "UNIVERSAL SCHEDULED AUTOMATION ENGINE (RECURRING & ONE-TIME ROUTINES):",
+                    "- You HAVE a built-in Universal Scheduler with tools: create_scheduled_job, list_scheduled_jobs, and manage_scheduled_job.",
+                    "- Whenever the owner asks to repeat ANY action every X minutes/hours, daily at a specific time, or once later — such as 'প্রতি ১০ মিনিট পরপর https://t.me/TaskMineOfficial/17 পোস্টটা KismetGiftChat-এ সরাসরি ফরওয়ার্ড করো, এখন না' — NEVER refuse and NEVER force copy-paste campaigns!",
+                    "- For recurring direct forwards/posts/bot-clicks/reactions, ALWAYS use create_scheduled_job with execution_mode='direct_tool' (zero LLM cost!). For example: tool_name='copy_or_forward_message', tool_args={'post_link': 'https://t.me/TaskMineOfficial/17', 'to_chat': 'KismetGiftChat', 'hide_sender': false}, schedule_type='interval', interval_minutes=10.",
+                    "- CRITICAL: When the owner says 'এখন না' / 'not now' / 'পরে থেকে' or just sent a message right before scheduling, pass start_immediately=false so it waits one full interval before the first run instead of double-posting immediately!",
+                    "- For direct forwards, ALWAYS keep hide_sender=false (true native Telegram forward preserving channel header, media, custom emojis, and buttons) unless the owner explicitly asks to hide the sender.",
+                    "- Use execution_mode='ai_task' only when the recurring task requires AI reasoning/inspection on every tick (e.g. checking a bot daily bonus and reporting balance).",
+                    "- CONTEXT MEMORY: Always remember recent post links (e.g. https://t.me/...) and chat/group usernames mentioned in earlier turns of the conversation instead of asking the owner to repeat them.",
                 ]
             )
 
@@ -1897,7 +2047,19 @@ class NexaAgentEngine:
             if not any(cfg.get(k) for k in ("perm_manage_account", "perm_control_server")):
                 return self._deny("perm_manage_account")
             _, client = await self._get_owner_client(owner_user_id)
-            target = _parse_chat_target(args.get("target"))
+            target, parsed_mid = parse_telegram_post_link(args.get("target"))
+            if target is None:
+                return {"ok": False, "error": "INVALID_TARGET", "message": "Provide a valid chat ID, @username, or Telegram post link."}
+            if parsed_mid is not None:
+                msg = await client.get_messages(target, int(parsed_mid))
+                msgs = [_serialize_message_with_buttons(msg)] if msg else []
+                return {
+                    "ok": True,
+                    "source_chat": target,
+                    "message_id": int(parsed_mid),
+                    "messages": msgs,
+                    "message": f"Read message #{parsed_mid} from {target}." if msgs else f"Message #{parsed_mid} not found in {target}.",
+                }
             lim = max(1, min(15, int(args.get("limit") or 5)))
             msgs: list[dict[str, Any]] = []
             async for m in client.get_chat_history(target, limit=lim):
@@ -2423,9 +2585,15 @@ class NexaAgentEngine:
             if not cfg.get("perm_manage_account"):
                 return self._deny("perm_manage_account")
             _, client = await self._get_owner_client(owner_user_id)
-            raw_source = str(args.get("source_chat") or "").strip()
-            source_chat = _parse_chat_target(raw_source)
-            msg_id = int(args["message_id"])
+            raw_source = str(args.get("post_link") or args.get("source_chat") or "").strip()
+            source_chat, parsed_mid = parse_telegram_post_link(raw_source, args.get("message_id"))
+            if source_chat is None or parsed_mid is None:
+                return {
+                    "ok": False,
+                    "error": "INVALID_POST_LINK",
+                    "message": "Provide a valid post_link (e.g. https://t.me/Channel/17) or both source_chat and message_id.",
+                }
+            msg_id = int(parsed_mid)
             note = str(args.get("note") or "").strip()
             method = str(args.get("method") or "auto").strip().lower()
             fallback_reason: str | None = None
@@ -2700,22 +2868,110 @@ class NexaAgentEngine:
 
         if tool_name == "copy_or_forward_message":
             _, client = await self._get_owner_client(owner_user_id)
-            from_chat = _parse_chat_target(args.get("from_chat"))
-            to_chat = _parse_chat_target(args.get("to_chat"))
-            msg_id = int(args["message_id"])
+            raw_src = args.get("post_link") or args.get("from_chat")
+            from_chat, parsed_mid = parse_telegram_post_link(raw_src, args.get("message_id"))
+            if from_chat is None or parsed_mid is None:
+                return {
+                    "ok": False,
+                    "error": "INVALID_POST_LINK",
+                    "message": "Provide a valid post_link (e.g. https://t.me/Channel/17) or both from_chat and message_id.",
+                }
+            msg_id = int(parsed_mid)
             hide_sender = bool(args.get("hide_sender", False))
-            dest = await client.get_chat(to_chat)
-            if dest.type in (ChatType.PRIVATE, ChatType.BOT) and not cfg.get("perm_send_private"):
-                return self._deny("perm_send_private")
-            if dest.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not cfg.get("perm_post_groups"):
-                return self._deny("perm_post_groups")
-            if dest.type == ChatType.CHANNEL and not cfg.get("perm_post_channels"):
-                return self._deny("perm_post_channels")
-            if hide_sender:
-                sent = await client.copy_message(chat_id=dest.id, from_chat_id=from_chat, message_id=msg_id)
-                return {"ok": True, "chat_id": dest.id, "message_id": getattr(sent, "id", None), "message": f"Copied message {msg_id} to {dest.id}."}
-            await client.forward_messages(chat_id=dest.id, from_chat_id=from_chat, message_ids=msg_id)
-            return {"ok": True, "chat_id": dest.id, "message": f"Forwarded message {msg_id} to {dest.id}."}
+            raw_targets = args.get("to_chats") or args.get("targets")
+            if isinstance(raw_targets, list) and raw_targets:
+                targets = [t for t in raw_targets if str(t or "").strip()]
+            elif args.get("to_chat") is not None and str(args.get("to_chat")).strip():
+                targets = [args.get("to_chat")]
+            else:
+                return {"ok": False, "error": "MISSING_TARGET", "message": "Provide to_chat or to_chats destination."}
+
+            sent_results: list[dict[str, Any]] = []
+            for idx, raw_t in enumerate(targets):
+                to_chat = _parse_chat_target(raw_t)
+                dest = await client.get_chat(to_chat)
+                if dest.type in (ChatType.PRIVATE, ChatType.BOT) and not cfg.get("perm_send_private"):
+                    return self._deny("perm_send_private")
+                if dest.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not cfg.get("perm_post_groups"):
+                    return self._deny("perm_post_groups")
+                if dest.type == ChatType.CHANNEL and not cfg.get("perm_post_channels"):
+                    return self._deny("perm_post_channels")
+                if hide_sender:
+                    sent = await client.copy_message(chat_id=dest.id, from_chat_id=from_chat, message_id=msg_id)
+                    sent_results.append({"chat_id": dest.id, "message_id": getattr(sent, "id", None)})
+                else:
+                    await client.forward_messages(chat_id=dest.id, from_chat_id=from_chat, message_ids=msg_id)
+                    sent_results.append({"chat_id": dest.id})
+                if idx + 1 < len(targets):
+                    await asyncio.sleep(3.0)
+
+            verb = "Copied" if hide_sender else "Forwarded"
+            return {
+                "ok": True,
+                "from_chat": from_chat,
+                "message_id": msg_id,
+                "targets": sent_results,
+                "message": f"{verb} message #{msg_id} from {from_chat} to {len(sent_results)} chat(s).",
+            }
+
+        # ----- Universal Agent Recurring & Scheduled Automation Engine (Owner Mode ONLY) -----
+        if tool_name == "create_scheduled_job":
+            if self.agent_scheduler is None:
+                return {"ok": False, "error": "SCHEDULER_UNAVAILABLE", "message": "Universal Agent Scheduler is not initialized."}
+            return await self.agent_scheduler.create_job(
+                owner_user_id=owner_user_id,
+                title=str(args.get("title") or "Scheduled Routine"),
+                execution_mode=str(args.get("execution_mode") or "direct_tool"),
+                schedule_type=str(args.get("schedule_type") or "interval"),
+                interval_minutes=args.get("interval_minutes"),
+                delay_minutes=args.get("delay_minutes"),
+                run_at_iso=args.get("run_at_iso"),
+                daily_time=args.get("daily_time"),
+                tz_name=args.get("timezone"),
+                start_immediately=bool(args.get("start_immediately", False)),
+                initial_delay_minutes=args.get("initial_delay_minutes"),
+                max_runs=args.get("max_runs"),
+                tool_name=args.get("tool_name"),
+                tool_args=args.get("tool_args") if isinstance(args.get("tool_args"), dict) else {},
+                ai_instruction=args.get("ai_instruction"),
+                notify_owner=args.get("notify_owner"),
+            )
+
+        if tool_name == "list_scheduled_jobs":
+            if self.agent_scheduler is None:
+                return {"ok": False, "error": "SCHEDULER_UNAVAILABLE", "message": "Universal Agent Scheduler is not initialized."}
+            st = str(args.get("status") or "all").strip().lower()
+            jobs = await self.agent_scheduler.list_user_jobs(owner_user_id, status=st)
+            compact = [
+                {
+                    "id": j.get("id"),
+                    "title": j.get("title"),
+                    "execution_mode": j.get("execution_mode"),
+                    "tool_name": j.get("tool_name"),
+                    "schedule": j.get("schedule_label"),
+                    "status": j.get("status"),
+                    "run_count": j.get("run_count", 0),
+                    "max_runs": j.get("max_runs"),
+                    "next_run_at": j.get("next_run_at"),
+                    "last_status": j.get("last_status"),
+                }
+                for j in jobs
+            ]
+            return {
+                "ok": True,
+                "count": len(compact),
+                "jobs": compact,
+                "message": f"Found {len(compact)} scheduled job(s).",
+            }
+
+        if tool_name == "manage_scheduled_job":
+            if self.agent_scheduler is None:
+                return {"ok": False, "error": "SCHEDULER_UNAVAILABLE", "message": "Universal Agent Scheduler is not initialized."}
+            return await self.agent_scheduler.manage_job(
+                owner_user_id=owner_user_id,
+                job_id=str(args.get("job_id") or ""),
+                action=str(args.get("action") or ""),
+            )
 
         if tool_name == "get_saved_messages":
             if not cfg.get("perm_manage_account"):

@@ -265,6 +265,7 @@ async def lifespan(_app: FastAPI):
 
     from ai_proxy_pool import AIProxyPool
     from agent_engine import NexaAgentEngine
+    from agent_scheduler import UniversalAgentScheduler
 
     ai_proxy_pool = AIProxyPool(cache=redis_cache)
     agent_engine = NexaAgentEngine(
@@ -274,7 +275,17 @@ async def lifespan(_app: FastAPI):
         proxy_pool=ai_proxy_pool,
         bot=None,
     )
+    agent_scheduler = UniversalAgentScheduler(
+        db=db_store,
+        cache=redis_cache,
+        manager=userbot_manager,
+        scheduler=scheduler,
+        agent_engine=agent_engine,
+        default_tz=str(tz) if tz else "Asia/Dhaka",
+    )
+    agent_engine.set_agent_scheduler(agent_scheduler)
     userbot_manager.set_agent_engine(agent_engine)
+    userbot_manager.set_agent_scheduler(agent_scheduler)
     logger.info("AI Proxy Pool initialized with %d proxy server(s).", len(ai_proxy_pool.nodes))
 
     # Start ftmgram controller bot BEFORE restoring userbots so revocation alerts deliver immediately
@@ -336,6 +347,10 @@ async def lifespan(_app: FastAPI):
                 await userbot_manager.reload_agent_scheduled_tasks()
             except Exception as exc:
                 logger.exception("Failed to reload AI agent scheduled tasks during startup: %s", exc)
+            try:
+                await agent_scheduler.reload_all_active_jobs()
+            except Exception as exc:
+                logger.exception("Failed to reload Universal Agent Jobs during startup: %s", exc)
             await userbot_manager.flush_pending_revoked_notifications()
             logger.info("Background userbot restoration complete.")
         except asyncio.CancelledError:

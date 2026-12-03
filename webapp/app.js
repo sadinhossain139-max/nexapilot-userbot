@@ -1815,7 +1815,8 @@
       </div>
       <div class="segmented">
         <button class="seg-btn ${sub === "chat" ? "active" : ""}" data-asub="chat" type="button">Chat</button>
-        <button class="seg-btn ${sub === "persona" ? "active" : ""}" data-asub="persona" type="button">Persona & Rules</button>
+        <button class="seg-btn ${sub === "jobs" ? "active" : ""}" data-asub="jobs" type="button">Routines</button>
+        <button class="seg-btn ${sub === "persona" ? "active" : ""}" data-asub="persona" type="button">Persona</button>
         <button class="seg-btn ${sub === "perms" ? "active" : ""}" data-asub="perms" type="button">Permissions</button>
       </div>
       <div id="agent-pane"><div class="skeleton" style="height:180px;"></div></div>`;
@@ -1833,19 +1834,134 @@
     });
 
     try {
-      const [cfgData, logsData] = await Promise.all([
+      const [cfgData, logsData, jobsData] = await Promise.all([
         api("/agent/config"),
         sub === "chat" ? api("/agent/logs?limit=8") : Promise.resolve(state.agentLogs || { logs: [] }),
+        sub === "jobs" ? api("/agent/jobs") : Promise.resolve(state.agentJobs || { jobs: [] }),
       ]);
       state.agentData = cfgData;
       if (sub === "chat") state.agentLogs = logsData;
+      if (sub === "jobs") state.agentJobs = jobsData;
 
       if (sub === "chat") renderAgentChatPane(cfgData, logsData.logs || []);
+      else if (sub === "jobs") renderAgentJobsPane(jobsData.jobs || []);
       else if (sub === "persona") renderAgentPersonaPane(cfgData);
       else renderAgentPermsPane(cfgData);
     } catch (err) {
       $("agent-pane").innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
     }
+  }
+
+  function formatShortTime(isoStr) {
+    if (!isoStr) return "—";
+    try {
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return "—";
+      return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return "—";
+    }
+  }
+
+  function renderAgentJobsPane(jobs) {
+    const activeCount = jobs.filter((j) => j.status === "active").length;
+    const listHtml =
+      jobs.length === 0
+        ? `<div class="empty-state" style="padding:26px 14px;">
+             ${I("clock", 26)}<br/>
+             <strong>No Scheduled Routines Yet</strong><br/>
+             <span style="font-size:12px;color:var(--text-dim);">
+               Tell your AI Agent to repeat any forward, group post, or daily bot task (e.g. "Forward https://t.me/Channel/17 to @MyGroup every 10 minutes, not now").
+             </span>
+           </div>`
+        : jobs
+            .map((j) => {
+              const isDirect = j.execution_mode === "direct_tool";
+              const st = String(j.status || "paused").toLowerCase();
+              const stCls =
+                st === "active"
+                  ? "pill-emerald"
+                  : st === "paused"
+                    ? "pill-blue"
+                    : st === "completed"
+                      ? "pill-gold"
+                      : "pill-crimson";
+              const modeBadge = isDirect
+                ? `<span class="pill pill-emerald">${I("bolt", 11)} Direct Tool</span>`
+                : `<span class="pill pill-blue">${I("bot", 11)} AI Routine</span>`;
+              const schedPill = `<span class="pill pill-gold">${I("clock", 11)} ${esc(j.schedule_label || j.schedule_type || "")}</span>`;
+              const runs = j.max_runs ? `${j.run_count || 0}/${j.max_runs}` : `${j.run_count || 0}`;
+              const nextStr = st === "active" ? formatShortTime(j.next_run_at) : "Paused";
+              const errNote = j.last_error
+                ? `<div class="job-error-note">${I("alert", 12)} ${esc(j.last_error)}</div>`
+                : "";
+
+              const toggleBtn =
+                st === "active"
+                  ? `<button class="btn btn-blue btn-sm" data-jact="pause" data-jid="${esc(j.id)}" type="button">${I("pause", 13)} Pause</button>`
+                  : `<button class="btn btn-emerald btn-sm" data-jact="resume" data-jid="${esc(j.id)}" type="button">${I("play", 13)} Resume</button>`;
+
+              return `
+                <div class="item-card job-card">
+                  <div class="item-top" style="margin-bottom:6px;">
+                    <div style="min-width:0;">
+                      <div class="job-title">${esc(j.title || j.id)}</div>
+                      <div class="mono" style="font-size:11px;color:var(--text-dim);">${esc(j.id)}${j.tool_name ? ` · ${esc(j.tool_name)}` : ""}</div>
+                    </div>
+                    <span class="pill ${stCls}">${esc(st.toUpperCase())}</span>
+                  </div>
+                  <div class="job-badges">
+                    ${modeBadge}
+                    ${schedPill}
+                  </div>
+                  <div class="job-meta-row">
+                    <span>Runs: <strong>${esc(runs)}</strong></span>
+                    <span>Next: <strong>${esc(nextStr)}</strong></span>
+                  </div>
+                  ${errNote}
+                  <div class="job-actions">
+                    ${toggleBtn}
+                    <button class="btn btn-ghost btn-sm" data-jact="run_now" data-jid="${esc(j.id)}" type="button">${I("bolt", 13)} Run Now</button>
+                    <button class="btn btn-crimson btn-sm" data-jact="delete" data-jid="${esc(j.id)}" type="button">${I("trash", 13)} Delete</button>
+                  </div>
+                </div>`;
+            })
+            .join("");
+
+    $("agent-pane").innerHTML = `
+      <div class="card-header" style="margin-bottom:10px;">
+        <span class="pill pill-blue">${I("clock", 12)} ${activeCount} Active · ${jobs.length} Total</span>
+        <button id="btn-jobs-refresh" class="btn btn-ghost btn-sm" type="button">${I("refresh", 13)} Refresh</button>
+      </div>
+      ${listHtml}`;
+
+    const refBtn = $("btn-jobs-refresh");
+    if (refBtn) {
+      refBtn.addEventListener("click", () => {
+        haptic("light");
+        renderAgentTab();
+      });
+    }
+
+    document.querySelectorAll("[data-jact]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const jid = btn.getAttribute("data-jid");
+        const act = btn.getAttribute("data-jact");
+        if (act === "delete" && !window.confirm(`Delete scheduled routine ${jid}?`)) return;
+        btn.disabled = true;
+        try {
+          const res = await api(`/agent/jobs/${encodeURIComponent(jid)}/${encodeURIComponent(act)}`, {
+            method: "POST",
+          });
+          haptic("medium");
+          toast(res.message || `Updated ${jid}`, "success");
+          await renderAgentTab();
+        } catch (err) {
+          toast(err.message || "Action failed", "error");
+          btn.disabled = false;
+        }
+      });
+    });
   }
 
   function renderAgentChatPane(data, logs) {

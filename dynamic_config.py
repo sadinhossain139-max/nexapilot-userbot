@@ -72,6 +72,12 @@ MANAGED_SETTINGS_SPEC: list[dict[str, Any]] = [
     {"key": "PREMIUM_ALLOW_AUTOREPLY", "section": "gating", "label": "Allow Auto-Replies on Premium", "type": "bool", "default": _env_bool("PREMIUM_ALLOW_AUTOREPLY", False)},
     {"key": "PREMIUM_ALLOW_AGENT", "section": "gating", "label": "Allow AI Agent Task Mode on Premium", "type": "bool", "default": _env_bool("PREMIUM_ALLOW_AGENT", True)},
     {"key": "ULTRA_ALLOW_VOICE_AGENT", "section": "gating", "label": "Allow Voice TTS Agent on Ultra", "type": "bool", "default": _env_bool("ULTRA_ALLOW_VOICE_AGENT", True)},
+    # Universal Agent Scheduler Quotas & Safety Limits
+    {"key": "MIN_DIRECT_JOB_INTERVAL_MIN", "section": "gating", "label": "Min Direct Tool Job Interval (Min)", "type": "int", "default": int(os.environ.get("MIN_DIRECT_JOB_INTERVAL_MIN", "5"))},
+    {"key": "MIN_AI_JOB_INTERVAL_MIN", "section": "gating", "label": "Min AI Routine Job Interval (Min)", "type": "int", "default": int(os.environ.get("MIN_AI_JOB_INTERVAL_MIN", "15"))},
+    {"key": "TRIAL_MAX_AGENT_JOBS", "section": "plans", "label": "Trial Max Agent Jobs", "type": "int", "default": int(os.environ.get("TRIAL_MAX_AGENT_JOBS", "2"))},
+    {"key": "PREMIUM_MAX_AGENT_JOBS", "section": "plans", "label": "Premium Max Agent Jobs", "type": "int", "default": int(os.environ.get("PREMIUM_MAX_AGENT_JOBS", "10"))},
+    {"key": "ULTRA_MAX_AGENT_JOBS", "section": "plans", "label": "Ultra Max Agent Jobs", "type": "int", "default": int(os.environ.get("ULTRA_MAX_AGENT_JOBS", "30"))},
 ]
 
 SPEC_BY_KEY: dict[str, dict[str, Any]] = {item["key"]: item for item in MANAGED_SETTINGS_SPEC}

@@ -1448,6 +1448,135 @@ class SupabaseStore:
         except Exception as exc:
             logger.debug("update_agent_scheduled_task skipped: %s", exc)
 
+    # -- Universal Agent Scheduled Jobs (`agent_jobs`) --
+
+    async def create_agent_job(self, payload: dict[str, Any]) -> dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        row = {
+            **payload,
+            "created_at": payload.get("created_at") or now_iso,
+            "updated_at": now_iso,
+        }
+        res = await self._run(
+            lambda: self._client.table("agent_jobs").insert(row).execute()
+        )
+        return res.data[0] if res.data else row
+
+    async def get_agent_job(
+        self, job_id: str, owner_user_id: int | None = None
+    ) -> dict[str, Any] | None:
+        try:
+            def _q():
+                q = self._client.table("agent_jobs").select("*").eq("id", str(job_id))
+                if owner_user_id is not None:
+                    q = q.eq("owner_user_id", int(owner_user_id))
+                return q.limit(1).execute()
+
+            res = await self._run(_q)
+            return res.data[0] if res.data else None
+        except Exception as exc:
+            logger.debug("get_agent_job skipped (ensure migrations/agent_jobs.sql was run): %s", exc)
+            return None
+
+    async def list_agent_jobs(
+        self, owner_user_id: int, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        try:
+            def _q():
+                q = (
+                    self._client.table("agent_jobs")
+                    .select("*")
+                    .eq("owner_user_id", int(owner_user_id))
+                )
+                if status and status != "all":
+                    q = q.eq("status", str(status))
+                return q.order("created_at", desc=True).execute()
+
+            res = await self._run(_q)
+            return res.data or []
+        except Exception as exc:
+            logger.debug("list_agent_jobs skipped (ensure migrations/agent_jobs.sql was run): %s", exc)
+            return []
+
+    async def list_all_active_agent_jobs(self) -> list[dict[str, Any]]:
+        try:
+            res = await self._run(
+                lambda: self._client.table("agent_jobs")
+                .select("*")
+                .eq("status", "active")
+                .execute()
+            )
+            return res.data or []
+        except Exception as exc:
+            logger.debug("list_all_active_agent_jobs skipped (ensure migrations/agent_jobs.sql was run): %s", exc)
+            return []
+
+    async def update_agent_job(
+        self,
+        job_id: str,
+        updates: dict[str, Any],
+        owner_user_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        payload = {
+            **updates,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            def _q():
+                q = self._client.table("agent_jobs").update(payload).eq("id", str(job_id))
+                if owner_user_id is not None:
+                    q = q.eq("owner_user_id", int(owner_user_id))
+                return q.execute()
+
+            res = await self._run(_q)
+            return res.data[0] if res.data else None
+        except Exception as exc:
+            logger.debug("update_agent_job skipped: %s", exc)
+            return None
+
+    async def delete_agent_job(self, job_id: str, owner_user_id: int) -> bool:
+        try:
+            res = await self._run(
+                lambda: self._client.table("agent_jobs")
+                .delete()
+                .eq("id", str(job_id))
+                .eq("owner_user_id", int(owner_user_id))
+                .execute()
+            )
+            return bool(res.data)
+        except Exception as exc:
+            logger.debug("delete_agent_job skipped: %s", exc)
+            return False
+
+    async def pause_all_user_agent_jobs(
+        self,
+        owner_user_id: int,
+        *,
+        status: str = "paused",
+        last_status: str = "paused_session",
+        last_error: str | None = None,
+    ) -> int:
+        payload: dict[str, Any] = {
+            "status": status,
+            "last_status": last_status,
+            "next_run_at": None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if last_error is not None:
+            payload["last_error"] = last_error[:300]
+        try:
+            res = await self._run(
+                lambda: self._client.table("agent_jobs")
+                .update(payload)
+                .eq("owner_user_id", int(owner_user_id))
+                .eq("status", "active")
+                .execute()
+            )
+            return len(res.data or [])
+        except Exception as exc:
+            logger.debug("pause_all_user_agent_jobs skipped: %s", exc)
+            return 0
+
     # -- Admin Panel tables (admin_users, app_settings, admin_audit_logs) --
 
     async def list_admin_users(self) -> list[dict[str, Any]]:
@@ -1630,6 +1759,7 @@ class UserbotManager:
         # Controller bot reference, AI Agent engine & dead-session notification queue / re-entrancy guard
         self._bot_ref: Any = None
         self._agent_engine: Any = None
+        self._agent_scheduler: Any = None
         self._pending_revoked_notices: list[tuple[int, int, str]] = []
         self._revoking_users: set[int] = set()
 
@@ -1640,6 +1770,10 @@ class UserbotManager:
     def set_agent_engine(self, engine: Any) -> None:
         """Attach the NexaAgentEngine for autonomous incoming message handling."""
         self._agent_engine = engine
+
+    def set_agent_scheduler(self, agent_scheduler: Any) -> None:
+        """Attach the UniversalAgentScheduler for lifecycle & logout/ban cleanup."""
+        self._agent_scheduler = agent_scheduler
 
     def register_agent_task_job(self, row: dict[str, Any]) -> None:
         """Schedule a persistent one-time agent_scheduled_tasks row in APScheduler."""
@@ -1852,7 +1986,7 @@ class UserbotManager:
             if resolved_owner is None:
                 resolved_owner = db_owner
 
-            # 2. Remove only this user's APScheduler jobs (sched_*)
+            # 2. Remove only this user's APScheduler jobs (sched_*) and pause Universal agent_jobs
             if user_id and self.scheduler is not None:
                 try:
                     for job in list(self.scheduler.get_jobs()):
@@ -1863,6 +1997,18 @@ class UserbotManager:
                                 pass
                 except Exception as exc:
                     logger.debug("Scheduler cleanup on revoke for user=%s failed: %s", user_id, exc)
+
+            if self._agent_scheduler is not None:
+                owner_for_jobs = resolved_owner or (user_id if user_id else None)
+                if owner_for_jobs:
+                    try:
+                        await self._agent_scheduler.pause_user_jobs(
+                            int(owner_for_jobs),
+                            reason="paused_session",
+                            last_error=reason,
+                        )
+                    except Exception as exc:
+                        logger.debug("Agent jobs pause on revoke for %s failed: %s", owner_for_jobs, exc)
 
             # 3. Cancel this user's campaign tasks & safely clean up dead client in memory
             if user_id:
@@ -2344,7 +2490,7 @@ class UserbotManager:
                 except Exception as exc:
                     logger.warning("Failed to mark campaign %s stopped on logout: %s", cmp_id, exc)
 
-        # 2. Remove APScheduler jobs & deactivate scheduled_posts
+        # 2. Remove APScheduler jobs & deactivate scheduled_posts + pause Universal agent_jobs
         try:
             active_jobs = await self.db.list_active_scheduled_posts(telegram_user_id)
             for row in active_jobs:
@@ -2355,6 +2501,17 @@ class UserbotManager:
                 await self.db.deactivate_scheduled_post(job_id, telegram_user_id)
         except Exception as exc:
             logger.warning("Error cleaning up scheduled jobs on logout for user=%s: %s", telegram_user_id, exc)
+
+        if self._agent_scheduler is not None:
+            owner_for_jobs = self._owner_id_cache.get(telegram_user_id) or telegram_user_id
+            try:
+                await self._agent_scheduler.pause_user_jobs(
+                    int(owner_for_jobs),
+                    reason="paused_logout",
+                    last_error="Account logged out by user",
+                )
+            except Exception as exc:
+                logger.warning("Error pausing agent_jobs on logout for user=%s: %s", owner_for_jobs, exc)
 
         # 3. Disable auto-replies in DB
         try:

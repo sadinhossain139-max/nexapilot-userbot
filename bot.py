@@ -925,6 +925,15 @@ class NexaPilotBot:
             if data == "np:agent:logs":
                 await self._view_agent_logs(cq, owner_id)
                 return
+            if data == "np:agent:jobs":
+                await self._view_agent_jobs(cq, owner_id)
+                return
+            if data.startswith("np:agent:job:"):
+                parts = data.split(":", 4)
+                if len(parts) == 5:
+                    _, _, _, act, jid = parts
+                    await self._handle_agent_job_action(cq, owner_id, jid, act)
+                return
             if data.startswith("np:pay:method:"):
                 _, _, _, plan_key, method_key = data.split(":", 4)
                 await self._view_payment_instructions(cq, owner_id, plan_key, method_key)
@@ -3296,7 +3305,10 @@ class NexaPilotBot:
                 make_button("Prompt & Rules", "np:agent:prompt", "ai_prompt", style="primary"),
             ],
             [
+                make_button("Scheduled Jobs", "np:agent:jobs", "schedules", style="primary"),
                 make_button("Action Logs", "np:agent:logs", "ai_logs", style="primary"),
+            ],
+            [
                 make_button("Main Menu", "np:home", "home", style="primary"),
             ],
         ]
@@ -3567,6 +3579,78 @@ class NexaPilotBot:
             ]
         )
         await self.edit_ui(cq, r, kb)
+
+    async def _view_agent_jobs(self, cq: CallbackQuery, owner_id: int) -> None:
+        sched = getattr(self.agent_engine, "agent_scheduler", None) if self.agent_engine else None
+        if sched is None:
+            r = RichText()
+            r.line("Universal Agent Scheduler is currently unavailable.", icon="warn")
+            await self.edit_ui(
+                cq,
+                r,
+                InlineKeyboardMarkup([[make_button("Back to AI Agent", "np:agent", "back", style="primary")]]),
+            )
+            return
+
+        jobs = await sched.list_user_jobs(owner_id, status="all")
+        r = RichText()
+        r.line(f"AI Agent Scheduled Jobs ({len(jobs)})", icon="ai_agent")
+        r.line("==================================")
+        rows: list[list[InlineKeyboardButton]] = []
+
+        if not jobs:
+            r.line("No scheduled routines yet.")
+            r.line("Ask your AI Agent to repeat any forward, group post, or daily task!", icon="spark")
+        else:
+            for job in jobs[:8]:
+                jid = str(job.get("id") or "")
+                st = str(job.get("status") or "paused").lower()
+                mode_tag = "Direct Tool" if job.get("execution_mode") == "direct_tool" else "AI Routine"
+                sched_lbl = str(job.get("schedule_label") or job.get("schedule_type") or "")
+                runs = int(job.get("run_count") or 0)
+                max_r = job.get("max_runs")
+                run_str = f"{runs}/{max_r}" if max_r else str(runs)
+                st_icon = "ok" if st == "active" else ("cmp_paused" if st == "paused" else "ai_task_done")
+                r.line(f"[{st.upper()}] {jid} — {str(job.get('title') or '')[:42]}", icon=st_icon)
+                r.line(f"  {mode_tag} | {sched_lbl} | Runs: {run_str}")
+                if job.get("last_error"):
+                    r.line(f"  Last note: {str(job['last_error'])[:80]}")
+
+                btn_row: list[InlineKeyboardButton] = []
+                if st == "active":
+                    btn_row.append(
+                        make_button(f"Pause {jid}", f"np:agent:job:pause:{jid}", "pause", style="primary")
+                    )
+                elif st in ("paused", "stopped"):
+                    btn_row.append(
+                        make_button(f"Resume {jid}", f"np:agent:job:resume:{jid}", "ai_perm_on", style="success")
+                    )
+                btn_row.append(
+                    make_button(f"Delete {jid}", f"np:agent:job:delete:{jid}", "delete", style="danger")
+                )
+                rows.append(btn_row)
+
+        rows.append([make_button("Refresh Jobs", "np:agent:jobs", "refresh", style="primary")])
+        rows.append(
+            [
+                make_button("Back to AI Agent", "np:agent", "back", style="primary"),
+                make_button("Main Menu", "np:home", "home", style="primary"),
+            ]
+        )
+        await self.edit_ui(cq, r, InlineKeyboardMarkup(rows))
+
+    async def _handle_agent_job_action(
+        self, cq: CallbackQuery, owner_id: int, job_id: str, action: str
+    ) -> None:
+        sched = getattr(self.agent_engine, "agent_scheduler", None) if self.agent_engine else None
+        if sched is None:
+            return
+        res = await sched.manage_job(owner_id, job_id, action)
+        try:
+            await cq.answer(str(res.get("message") or "Updated.")[:180], show_alert=not bool(res.get("ok")))
+        except Exception:
+            pass
+        await self._view_agent_jobs(cq, owner_id)
 
     async def _show_upgrade_wall(
         self,

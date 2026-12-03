@@ -1702,3 +1702,52 @@ async def webapp_agent_clear_memory(
         await cache.clear_agent_memory(owner_id, "miniapp")
         await cache.clear_agent_memory(owner_id, "bot")
     return {"cleared": True}
+
+
+@router.get("/agent/jobs")
+async def webapp_agent_jobs(
+    status_filter: str = Query("all", alias="status"),
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    eng = _get_agent_engine()
+    sched = getattr(eng, "agent_scheduler", None)
+    if sched is None:
+        return {"jobs": []}
+    owner_id = user["owner_user_id"]
+    jobs = await sched.list_user_jobs(owner_id, status=status_filter)
+    return {"jobs": jobs}
+
+
+@router.post("/agent/jobs/{job_id}/{action}")
+async def webapp_manage_agent_job(
+    job_id: str,
+    action: str,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    eng = _get_agent_engine()
+    sched = getattr(eng, "agent_scheduler", None)
+    if sched is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Universal Agent Scheduler is not initialized.",
+        )
+    act = action.strip().lower()
+    if act not in ("pause", "resume", "delete", "run_now"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid action. Expected pause, resume, delete, or run_now.",
+        )
+    owner_id = user["owner_user_id"]
+    res = await sched.manage_job(owner_id, job_id, act)
+    if not res.get("ok"):
+        code = res.get("error") or "JOB_ACTION_FAILED"
+        http_status = (
+            status.HTTP_404_NOT_FOUND
+            if code == "JOB_NOT_FOUND"
+            else status.HTTP_403_FORBIDDEN
+            if code in ("PLAN_REQUIRED", "JOB_QUOTA_REACHED")
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=http_status, detail=res.get("message") or code)
+    return res
+

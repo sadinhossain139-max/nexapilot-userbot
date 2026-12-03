@@ -378,6 +378,12 @@ async def admin_ban_user(
         for acc in accounts:
             uid = int(acc["telegram_user_id"])
             await manager.stop_client(uid)
+        agent_sched = getattr(manager, "_agent_scheduler", None)
+        if agent_sched is not None:
+            try:
+                await agent_sched.pause_user_jobs(target_user_id, reason="paused_banned")
+            except Exception as exc:
+                logger.debug("Failed to pause agent_jobs on ban for %s: %s", target_user_id, exc)
 
     if cache is not None:
         await cache.invalidate_user_cache(target_user_id)
