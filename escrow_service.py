@@ -17,6 +17,8 @@ logger = logging.getLogger("nexapilot.escrow_service")
 
 VALID_ADMIN_STATUSES: frozenset[str] = frozenset({"online", "offline", "busy"})
 VALID_PAYMENT_METHODS: frozenset[str] = frozenset({"bkash", "nagad"})
+VALID_FEE_PAYERS: frozenset[str] = frozenset({"buyer", "seller", "split"})
+VALID_DISPUTE_DECISIONS: frozenset[str] = frozenset({"release", "refund", "partial"})
 
 # Deal statuses where funds are currently held by the assigned admin
 FUNDS_HELD_STATUSES: frozenset[str] = frozenset(
@@ -28,6 +30,7 @@ ACTIVE_DEAL_STATUSES: frozenset[str] = frozenset(
         "admin_assigned",
         "awaiting_payment",
         "payment_submitted",
+        "payment_partial",
         "admin_approved",
         "delivered",
         "buyer_confirmed",
@@ -40,7 +43,8 @@ VALID_DEAL_TRANSITIONS: dict[str, frozenset[str]] = {
     "created": frozenset({"admin_assigned", "cancelled", "expired"}),
     "admin_assigned": frozenset({"awaiting_payment", "created", "cancelled", "expired"}),
     "awaiting_payment": frozenset({"payment_submitted", "cancelled", "expired"}),
-    "payment_submitted": frozenset({"admin_approved", "awaiting_payment", "disputed", "cancelled"}),
+    "payment_submitted": frozenset({"admin_approved", "payment_partial", "awaiting_payment", "disputed", "cancelled"}),
+    "payment_partial": frozenset({"payment_submitted", "admin_approved", "awaiting_payment", "disputed", "refunded", "cancelled"}),
     "admin_approved": frozenset({"delivered", "buyer_confirmed", "disputed", "refunded"}),
     "delivered": frozenset({"buyer_confirmed", "disputed", "refunded"}),
     "buyer_confirmed": frozenset({"released", "disputed"}),
@@ -53,9 +57,13 @@ VALID_DEAL_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 
 DEFAULT_ADMIN_OFFER_TIMEOUT_MINUTES = 5
-DEFAULT_FEE_PERCENT = 2.0  # 2% default escrow fee (can be overridden per deal)
+DEFAULT_FEE_PERCENT = 2.0  # >1,000 BDT: 2%; <=1,000 BDT: flat 20 BDT
+FLAT_FEE_THRESHOLD_BDT = 1000.0
+FLAT_FEE_AMOUNT_BDT = 20.0
+DEFAULT_NEW_ADMIN_DEAL_LIMIT = 5000.0
 BD_WALLET_RE = re.compile(r"^(?:\+?88)?(01[3-9]\d{8})$")
 TRX_ID_RE = re.compile(r"^[A-Z0-9_-]{6,32}$")
+_BN_DIGIT_MAP = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
 class EscrowPermissionError(PermissionError):
@@ -85,6 +93,119 @@ def _parse_iso(raw: Any) -> datetime | None:
 def _money(val: Any) -> float:
     d = Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return float(d)
+
+
+def calculate_escrow_fee(amount: float, *, percent_above_threshold: float = DEFAULT_FEE_PERCENT) -> float:
+    """Owner-approved Phase 2 fee slab: <= 1,000 BDT -> flat 20 BDT; > 1,000 BDT -> 2%."""
+    amt = _money(amount)
+    if amt <= 0:
+        raise EscrowValidationError("Deal amount must be greater than 0.")
+    if amt <= FLAT_FEE_THRESHOLD_BDT:
+        return _money(FLAT_FEE_AMOUNT_BDT)
+    return _money(amt * (float(percent_above_threshold) / 100.0))
+
+
+def compute_fee_breakdown(
+    amount: float,
+    *,
+    fee_amount: float | None = None,
+    fee_payer: str = "seller",
+    percent_above_threshold: float = DEFAULT_FEE_PERCENT,
+) -> dict[str, Any]:
+    """Compute exact buyer_total_payable, seller_payout, and fee split by fee_payer (buyer|seller|split)."""
+    amt = _money(amount)
+    payer = str(fee_payer or "seller").strip().lower()
+    if payer not in VALID_FEE_PAYERS:
+        raise EscrowValidationError("fee_payer must be 'buyer', 'seller', or 'split'.")
+    fee = _money(fee_amount) if fee_amount is not None else calculate_escrow_fee(amt, percent_above_threshold=percent_above_threshold)
+    if fee < 0:
+        raise EscrowValidationError("Fee cannot be negative.")
+
+    if payer == "buyer":
+        buyer_fee = fee
+        seller_fee = 0.0
+    elif payer == "split":
+        buyer_fee = _money(fee / 2.0)
+        seller_fee = _money(fee - buyer_fee)
+    else:  # seller
+        buyer_fee = 0.0
+        seller_fee = fee
+
+    buyer_total_payable = _money(amt + buyer_fee)
+    seller_payout = _money(amt - seller_fee)
+    if seller_payout <= 0:
+        raise EscrowValidationError("Deal amount must be greater than the seller's share of the fee.")
+
+    return {
+        "amount": amt,
+        "fee_amount": fee,
+        "fee_payer": payer,
+        "buyer_fee_amount": buyer_fee,
+        "seller_fee_amount": seller_fee,
+        "buyer_total_payable": buyer_total_payable,
+        "seller_payout": seller_payout,
+    }
+
+
+def calculate_progressive_admin_limit(completed_deals: int) -> float:
+    """New escrow admins start with a small deal cap that grows automatically with completed deals."""
+    c = max(0, int(completed_deals))
+    if c >= 25:
+        return 100000.0
+    if c >= 10:
+        return 50000.0
+    if c >= 3:
+        return 15000.0
+    return DEFAULT_NEW_ADMIN_DEAL_LIMIT
+
+
+def parse_bd_payment_sms(raw_text: str) -> dict[str, Any]:
+    """
+    Extract method (bkash/nagad), amount, and TrxID from a forwarded BD payment SMS/notification.
+    Used ONLY for suggestion matching — NEVER triggers auto-approval.
+    """
+    txt = str(raw_text or "").translate(_BN_DIGIT_MAP).strip()
+    low = txt.lower()
+    method: str | None = None
+    if "bkash" in low or "বিকাশ" in low:
+        method = "bkash"
+    elif "nagad" in low or "নগদ" in low:
+        method = "nagad"
+
+    trx_id: str | None = None
+    m_trx = re.search(
+        r"(?:trx\s*id|txnid|txn\s*id|transaction\s*id|ট্রানজেকশন\s*আইডি)\s*[:#\-]?\s*([A-Za-z0-9_-]{6,32})",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if m_trx:
+        trx_id = m_trx.group(1).strip().upper()
+    else:
+        # Fallback: standalone alphanumeric token containing both letters and digits (8-16 chars)
+        for tok in re.findall(r"\b[A-Za-z0-9]{8,16}\b", txt):
+            if any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok):
+                trx_id = tok.upper()
+                break
+
+    amount: float | None = None
+    m_amt = re.search(
+        r"(?:tk\.?|bdt|টাকা|amount\s*[:\-]?|received\s+tk\.?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if not m_amt:
+        m_amt = re.search(
+            r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:tk\.?|bdt|টাকা)",
+            txt,
+            flags=re.IGNORECASE,
+        )
+    if m_amt:
+        try:
+            amount = _money(m_amt.group(1).replace(",", ""))
+        except Exception:
+            amount = None
+
+    return {"method": method, "amount": amount, "trx_id": trx_id}
 
 
 def normalize_bd_wallet(raw: str | None) -> str | None:
@@ -192,7 +313,7 @@ class EscrowService:
         bkash_number: str | None = None,
         nagad_number: str | None = None,
         max_active_deals: int = 5,
-        max_deal_amount: float = 100000.0,
+        max_deal_amount: float | None = None,
         fee_share_percent: float = 50.0,
         status: str = "offline",
     ) -> dict[str, Any]:
@@ -207,6 +328,14 @@ class EscrowService:
         if not bkash and not nagad:
             raise EscrowValidationError("Provide at least one wallet number (bKash or Nagad).")
 
+        existing = await self.store.get_escrow_admin(telegram_user_id)
+        completed_cnt = int((existing or {}).get("completed_deals_count") or 0)
+        resolved_limit = (
+            _money(max(1.0, float(max_deal_amount)))
+            if max_deal_amount is not None
+            else calculate_progressive_admin_limit(completed_cnt)
+        )
+
         row = await self.store.upsert_escrow_admin(
             {
                 "telegram_user_id": int(telegram_user_id),
@@ -216,7 +345,7 @@ class EscrowService:
                 "nagad_number": nagad,
                 "status": st,
                 "max_active_deals": max(1, int(max_active_deals)),
-                "max_deal_amount": _money(max(1.0, float(max_deal_amount))),
+                "max_deal_amount": resolved_limit,
                 "fee_share_percent": _money(fee_share_percent),
                 "is_active": True,
             }
@@ -383,14 +512,17 @@ class EscrowService:
         buyer_username: str | None = None,
         seller_username: str | None = None,
         fee_amount: float | None = None,
+        fee_payer: str = "seller",
         preferred_admin_id: int | None = None,
         buyer_wallet: str | None = None,
         seller_wallet: str | None = None,
     ) -> dict[str, Any]:
         """
         Create a new escrow deal:
-        1. Screens BOTH buyer & seller against scammer_registry first; if matched, halts deal & returns scammer_alert=True.
-        2. Selects online admin (manual pick OR round-robin) and transitions created -> admin_assigned with timeout.
+        1. Applies Phase 2 fee slab (<=1,000 BDT flat 20 BDT; >1,000 BDT 2%) and fee_payer (buyer|seller|split).
+        2. Screens BOTH buyer & seller against scammer_registry first; if matched, halts deal & returns scammer_alert=True.
+        3. Selects online admin (manual pick OR round-robin) and transitions created -> admin_assigned with 5m timeout.
+        4. Attaches party_trust (trust score + past ratings) so both parties see reputation up front.
         """
         if int(buyer_id) == int(seller_id):
             raise EscrowValidationError("Buyer and seller cannot be the same user.")
@@ -401,10 +533,18 @@ class EscrowService:
         if not desc:
             raise EscrowValidationError("Item description cannot be empty.")
 
-        fee = _money(fee_amount) if fee_amount is not None else _money(amt * (self.default_fee_percent / 100.0))
-        if fee < 0 or fee >= amt:
-            raise EscrowValidationError("Fee must be >= 0 and less than deal amount.")
-        seller_payout = _money(amt - fee)
+        breakdown = compute_fee_breakdown(
+            amt,
+            fee_amount=fee_amount,
+            fee_payer=fee_payer,
+            percent_above_threshold=self.default_fee_percent,
+        )
+        fee = breakdown["fee_amount"]
+        seller_payout = breakdown["seller_payout"]
+        buyer_total_payable = breakdown["buyer_total_payable"]
+        buyer_fee_amount = breakdown["buyer_fee_amount"]
+        seller_fee_amount = breakdown["seller_fee_amount"]
+        norm_fee_payer = breakdown["fee_payer"]
 
         # Generate unique NP-xxxx ID
         deal_id = _generate_deal_id()
@@ -439,6 +579,10 @@ class EscrowService:
                     "item_description": desc,
                     "amount": amt,
                     "fee_amount": fee,
+                    "fee_payer": norm_fee_payer,
+                    "buyer_fee_amount": buyer_fee_amount,
+                    "seller_fee_amount": seller_fee_amount,
+                    "buyer_total_payable": buyer_total_payable,
                     "seller_payout": seller_payout,
                     "admin_fee_share": 0.0,
                     "owner_fee_share": 0.0,
@@ -467,7 +611,7 @@ class EscrowService:
 
         # Select Admin (manual online pick or round-robin)
         chosen = await self._pick_eligible_admin(
-            amount=amt,
+            amount=buyer_total_payable,
             buyer_id=buyer_id,
             seller_id=seller_id,
             preferred_admin_id=preferred_admin_id,
@@ -495,6 +639,10 @@ class EscrowService:
                 "item_description": desc,
                 "amount": amt,
                 "fee_amount": fee,
+                "fee_payer": norm_fee_payer,
+                "buyer_fee_amount": buyer_fee_amount,
+                "seller_fee_amount": seller_fee_amount,
+                "buyer_total_payable": buyer_total_payable,
                 "seller_payout": seller_payout,
                 "admin_fee_share": admin_share,
                 "owner_fee_share": owner_share,
@@ -512,13 +660,27 @@ class EscrowService:
             action="create_deal",
             entity_type="deal",
             entity_id=deal_id,
-            details={"amount": amt, "fee": fee, "assigned_admin_id": admin_uid},
+            details={
+                "amount": amt,
+                "fee": fee,
+                "fee_payer": norm_fee_payer,
+                "buyer_total_payable": buyer_total_payable,
+                "seller_payout": seller_payout,
+                "assigned_admin_id": admin_uid,
+            },
         )
+        party_trust = {
+            "buyer": await self.get_user_trust_profile(buyer_id),
+            "seller": await self.get_user_trust_profile(seller_id),
+            "assigned_admin": await self.get_user_trust_profile(admin_uid),
+        }
         return {
             "ok": True,
             "scammer_alert": False,
             "deal": deal,
             "assigned_admin": chosen,
+            "fee_breakdown": breakdown,
+            "party_trust": party_trust,
         }
 
     async def respond_to_deal_offer(
@@ -559,6 +721,7 @@ class EscrowService:
                 entity_id=deal_id,
                 details={"wallet_shown": wallet_summary},
             )
+            payable = float(deal.get("buyer_total_payable") or deal["amount"])
             return {
                 "ok": True,
                 "action": "accepted",
@@ -566,6 +729,10 @@ class EscrowService:
                 "payment_instructions": {
                     "deal_id": deal["id"],
                     "amount": float(deal["amount"]),
+                    "fee_amount": float(deal.get("fee_amount") or 0),
+                    "fee_payer": deal.get("fee_payer") or "seller",
+                    "buyer_total_payable": payable,
+                    "seller_payout": float(deal.get("seller_payout") or deal["amount"]),
                     "bkash_number": wallets["bkash"],
                     "nagad_number": wallets["nagad"],
                     "reference": deal["id"],
@@ -724,20 +891,96 @@ class EscrowService:
         }
 
     async def admin_review_payment(
-        self, *, deal_id: str, admin_id: int, approve: bool, reason: str = ""
+        self,
+        *,
+        deal_id: str,
+        admin_id: int,
+        approve: bool,
+        reason: str = "",
+        received_amount: float | None = None,
+        confirm_overpayment: bool = False,
     ) -> dict[str, Any]:
-        """ONLY the assigned admin can Approve (money received) or Reject the buyer's TrxID."""
+        """
+        ONLY the assigned admin can Approve (money received) or Reject the buyer's TrxID.
+        Phase 2: If received_amount is provided and does not match buyer_total_payable:
+          - received < expected -> marks deal 'payment_partial' with shortfall warning (does NOT approve).
+          - received > expected -> returns overpayment warning unless confirm_overpayment=True.
+        """
         deal = await self.store.get_deal(deal_id)
         if not deal:
             raise EscrowValidationError(f"Deal {deal_id} not found.")
         if int(deal.get("assigned_admin_id") or 0) != int(admin_id):
             raise EscrowPermissionError("Only the assigned escrow admin can approve or reject this payment.")
 
+        expected = _money(deal.get("buyer_total_payable") or deal["amount"])
+
         if approve:
+            if received_amount is not None:
+                rec = _money(received_amount)
+                if rec <= 0:
+                    raise EscrowValidationError("received_amount must be greater than 0.")
+                if rec < expected - 0.01:
+                    self._assert_transition(deal["status"], "payment_partial")
+                    shortfall = _money(expected - rec)
+                    updated = await self.store.update_deal(
+                        deal_id,
+                        {
+                            "status": "payment_partial",
+                            "received_amount": rec,
+                            "payment_status_note": f"partial:shortfall={shortfall}",
+                        },
+                    )
+                    await self._audit(
+                        actor_user_id=admin_id,
+                        actor_role="admin",
+                        action="payment_partial_mismatch",
+                        entity_type="deal",
+                        entity_id=deal_id,
+                        details={"expected": expected, "received": rec, "shortfall": shortfall},
+                    )
+                    return {
+                        "ok": False,
+                        "action": "partial_mismatch",
+                        "amount_mismatch": True,
+                        "expected_amount": expected,
+                        "received_amount": rec,
+                        "shortfall": shortfall,
+                        "deal": updated,
+                        "notify_buyer_id": int(deal["buyer_id"]),
+                        "warning": f"Partial payment detected! Expected {expected:.2f} BDT, received {rec:.2f} BDT (shortfall {shortfall:.2f} BDT). Deal marked 'payment_partial'.",
+                    }
+                if rec > expected + 0.01 and not confirm_overpayment:
+                    excess = _money(rec - expected)
+                    await self._audit(
+                        actor_user_id=admin_id,
+                        actor_role="admin",
+                        action="payment_overpaid_warning",
+                        entity_type="deal",
+                        entity_id=deal_id,
+                        details={"expected": expected, "received": rec, "excess": excess},
+                    )
+                    return {
+                        "ok": False,
+                        "action": "overpaid_warning",
+                        "amount_mismatch": True,
+                        "expected_amount": expected,
+                        "received_amount": rec,
+                        "excess": excess,
+                        "deal": deal,
+                        "warning": f"Overpayment detected! Expected {expected:.2f} BDT, received {rec:.2f} BDT (+{excess:.2f} BDT). Confirm explicitly if intended.",
+                    }
+
             self._assert_transition(deal["status"], "admin_approved")
+            actual_received = _money(received_amount) if received_amount is not None else expected
+            note = "exact" if abs(actual_received - expected) <= 0.01 else f"overpaid:+{_money(actual_received - expected)}"
             updated = await self.store.update_deal(
                 deal_id,
-                {"status": "admin_approved", "admin_approved_at": _now_utc().isoformat()},
+                {
+                    "status": "admin_approved",
+                    "admin_approved_at": _now_utc().isoformat(),
+                    "received_amount": actual_received,
+                    "payment_status_note": note,
+                },
             )
             await self._audit(
                 actor_user_id=admin_id,
@@ -745,11 +988,16 @@ class EscrowService:
                 action="admin_approve_payment",
                 entity_type="deal",
                 entity_id=deal_id,
-                details={"amount": float(deal["amount"]), "trx_id": deal.get("payment_trx_id")},
+                details={
+                    "expected": expected,
+                    "received": actual_received,
+                    "trx_id": deal.get("payment_trx_id"),
+                },
             )
             return {
                 "ok": True,
                 "action": "approved",
+                "amount_mismatch": False,
                 "deal": updated,
                 "notify_seller_id": int(deal["seller_id"]),
                 "notify_buyer_id": int(deal["buyer_id"]),
@@ -762,6 +1010,8 @@ class EscrowService:
                 "status": "awaiting_payment",
                 "payment_trx_id": None,
                 "payment_submitted_at": None,
+                "received_amount": None,
+                "payment_status_note": None,
             },
         )
         await self._audit(
@@ -854,6 +1104,8 @@ class EscrowService:
             deal_id,
             {"status": "completed", "completed_at": now_iso},
         )
+        # Phase 2: Auto-update admin completed count, trust score & progressive deal limit
+        await self._refresh_admin_trust_and_limit(admin_id)
         await self._audit(
             actor_user_id=admin_id,
             actor_role="admin",
@@ -888,6 +1140,8 @@ class EscrowService:
             if self.is_owner(actor_id)
             else ("buyer" if int(actor_id) == int(deal["buyer_id"]) else ("seller" if int(actor_id) == int(deal["seller_id"]) else "admin"))
         )
+        if deal.get("assigned_admin_id"):
+            await self._refresh_admin_trust_and_limit(int(deal["assigned_admin_id"]))
         await self._audit(
             actor_user_id=actor_id,
             actor_role=role,
@@ -898,18 +1152,175 @@ class EscrowService:
         )
         return {"ok": True, "deal": updated}
 
-    async def resolve_dispute_refund(
-        self, *, deal_id: str, actor_id: int, reason: str = ""
+    async def cast_dispute_vote(
+        self,
+        *,
+        deal_id: str,
+        voter_id: int,
+        decision: str,
+        reason: str,
+        partial_buyer_amount: float | None = None,
+        partial_seller_amount: float | None = None,
     ) -> dict[str, Any]:
+        """
+        Phase 2 Dispute Governance:
+        - The admin holding funds (assigned_admin_id) CANNOT vote or decide alone.
+        - Owner decision resolves immediately.
+        - Otherwise, 2 independent registered admins agreeing on the same decision resolves the dispute.
+        - Supports 'release', 'refund', or 'partial' with mandatory reason logged in audit trail.
+        """
         deal = await self.store.get_deal(deal_id)
         if not deal:
             raise EscrowValidationError(f"Deal {deal_id} not found.")
-        if int(deal.get("assigned_admin_id") or 0) != int(actor_id) and not self.is_owner(actor_id):
+        if deal.get("status") != "disputed":
+            raise EscrowValidationError(f"Deal {deal_id} is not in disputed status (status={deal.get('status')}).")
+
+        dec = str(decision or "").strip().lower()
+        if dec not in VALID_DISPUTE_DECISIONS:
+            raise EscrowValidationError("decision must be 'release', 'refund', or 'partial'.")
+        clean_reason = str(reason or "").strip()[:400]
+        if not clean_reason:
+            raise EscrowValidationError("A clear reason is required for every dispute vote.")
+
+        holding_admin_id = int(deal.get("assigned_admin_id") or 0)
+        is_owner = self.is_owner(voter_id)
+
+        if not is_owner:
+            if holding_admin_id and int(voter_id) == holding_admin_id:
+                raise EscrowPermissionError(
+                    "Conflict of interest: the admin holding funds cannot vote or decide on their own disputed deal."
+                )
+            adm = await self.store.get_escrow_admin(voter_id)
+            if not adm or not adm.get("is_active", True):
+                raise EscrowPermissionError("Only the Owner or another active Escrow Admin can vote on disputes.")
+
+        buyer_ref: float | None = None
+        seller_pay: float | None = None
+        if dec == "partial":
+            if partial_buyer_amount is None or partial_seller_amount is None:
+                raise EscrowValidationError("Partial resolution requires both partial_buyer_amount and partial_seller_amount.")
+            buyer_ref = _money(partial_buyer_amount)
+            seller_pay = _money(partial_seller_amount)
+            max_pool = _money(deal.get("received_amount") or deal.get("buyer_total_payable") or deal["amount"])
+            if buyer_ref < 0 or seller_pay < 0 or _money(buyer_ref + seller_pay) > max_pool + 0.01:
+                raise EscrowValidationError(
+                    f"Partial amounts ({buyer_ref} + {seller_pay}) cannot exceed held amount ({max_pool})."
+                )
+
+        vote_row = await self.store.create_dispute_vote(
+            {
+                "deal_id": deal["id"],
+                "voter_id": int(voter_id),
+                "voter_role": "owner" if is_owner else "admin",
+                "decision": dec,
+                "partial_buyer_amount": buyer_ref,
+                "partial_seller_amount": seller_pay,
+                "reason": clean_reason,
+            }
+        )
+        await self._audit(
+            actor_user_id=voter_id,
+            actor_role="owner" if is_owner else "admin",
+            action="cast_dispute_vote",
+            entity_type="deal",
+            entity_id=deal["id"],
+            details={
+                "decision": dec,
+                "reason": clean_reason,
+                "partial_buyer_amount": buyer_ref,
+                "partial_seller_amount": seller_pay,
+            },
+        )
+
+        votes = await self.store.list_dispute_votes(deal["id"])
+        matching_admin_votes = [
+            v for v in votes if v.get("voter_role") == "admin" and v.get("decision") == dec
+        ]
+
+        resolved = is_owner or len(matching_admin_votes) >= 2
+        if not resolved:
+            return {
+                "ok": True,
+                "resolved": False,
+                "vote": vote_row,
+                "votes_for_decision": len(matching_admin_votes),
+                "votes_needed": 2,
+                "deal": deal,
+            }
+
+        target_status = "refunded" if dec == "refund" else "completed"
+        self._assert_transition(deal["status"], target_status)
+        voters_used = [int(voter_id)] if is_owner else [int(v["voter_id"]) for v in matching_admin_votes[:2]]
+        if dec == "refund":
+            buyer_ref = _money(deal.get("received_amount") or deal.get("buyer_total_payable") or deal["amount"])
+            seller_pay = 0.0
+        elif dec == "release":
+            buyer_ref = 0.0
+            seller_pay = _money(deal.get("seller_payout") or deal["amount"])
+
+        now_iso = _now_utc().isoformat()
+        updates: dict[str, Any] = {
+            "status": target_status,
+            "dispute_resolution": dec,
+            "dispute_buyer_refund": buyer_ref,
+            "dispute_seller_payout": seller_pay,
+            "dispute_resolved_by": {
+                "method": "owner_override" if is_owner else "two_admin_vote",
+                "voters": voters_used,
+                "reason": clean_reason,
+                "resolved_at": now_iso,
+            },
+        }
+        if target_status == "completed":
+            updates["completed_at"] = now_iso
+        updated = await self.store.update_deal(deal["id"], updates)
+        if holding_admin_id:
+            await self._refresh_admin_trust_and_limit(holding_admin_id)
+        await self._audit(
+            actor_user_id=voter_id,
+            actor_role="owner" if is_owner else "admin",
+            action=f"dispute_resolved_{dec}",
+            entity_type="deal",
+            entity_id=deal["id"],
+            details={
+                "decision": dec,
+                "voters": voters_used,
+                "buyer_refund": buyer_ref,
+                "seller_payout": seller_pay,
+                "reason": clean_reason,
+            },
+        )
+        return {
+            "ok": True,
+            "resolved": True,
+            "decision": dec,
+            "voters": voters_used,
+            "vote": vote_row,
+            "deal": updated,
+        }
+
+    async def resolve_dispute_refund(
+        self, *, deal_id: str, actor_id: int, reason: str = ""
+    ) -> dict[str, Any]:
+        """Direct refund: for disputed deals, Owner-only (holding admin cannot decide alone)."""
+        deal = await self.store.get_deal(deal_id)
+        if not deal:
+            raise EscrowValidationError(f"Deal {deal_id} not found.")
+        if deal.get("status") == "disputed":
+            if not self.is_owner(actor_id):
+                raise EscrowPermissionError(
+                    "Disputed deals require Owner decision or 2 independent admin votes via cast_dispute_vote."
+                )
+        elif int(deal.get("assigned_admin_id") or 0) != int(actor_id) and not self.is_owner(actor_id):
             raise EscrowPermissionError("Only the assigned admin or Owner can refund a deal.")
         self._assert_transition(deal["status"], "refunded")
         updated = await self.store.update_deal(
             deal_id,
-            {"status": "refunded", "dispute_reason": reason[:300] or deal.get("dispute_reason")},
+            {
+                "status": "refunded",
+                "dispute_resolution": "refund",
+                "dispute_reason": reason[:300] or deal.get("dispute_reason"),
+            },
         )
         await self._audit(
             actor_user_id=actor_id,
@@ -943,7 +1354,254 @@ class EscrowService:
         return {"ok": True, "deal": updated}
 
     # -----------------------------------------------------------------------
-    # 6. Ledger / Accounting (Per-Admin Dashboard, Owner Summary, Daily Report)
+    # 7. Trust Score, Progressive Admin Limits & Post-Deal Ratings
+    # -----------------------------------------------------------------------
+
+    async def get_user_trust_profile(self, user_id: int) -> dict[str, Any]:
+        """Compute live Trust Score (0-100) for any Buyer, Seller, or Escrow Admin from deals + ratings."""
+        uid = int(user_id)
+        user_deals = await self.store.list_deals(user_id=uid, limit=500)
+        admin_deals = await self.store.list_deals(admin_id=uid, limit=500)
+        seen: dict[str, dict[str, Any]] = {}
+        for d in user_deals + admin_deals:
+            seen[str(d["id"])] = d
+        all_deals = list(seen.values())
+
+        completed_cnt = sum(1 for d in all_deals if d.get("status") == "completed")
+        disputed_cnt = sum(
+            1 for d in all_deals if d.get("status") == "disputed" or bool(d.get("dispute_reason"))
+        )
+        ratings = await self.store.list_ratings_for_user(uid, limit=50)
+        ratings_cnt = len(ratings)
+        avg_rating = round(sum(int(r.get("stars") or 0) for r in ratings) / ratings_cnt, 2) if ratings_cnt else 0.0
+
+        score = 50.0 + min(35.0, completed_cnt * 4.0) - (disputed_cnt * 12.0)
+        if ratings_cnt > 0:
+            score += (avg_rating - 3.0) * 7.5
+        score = round(max(0.0, min(100.0, score)), 2)
+
+        if score < 35.0:
+            tier = "high_risk"
+        elif completed_cnt >= 10 and score >= 75.0:
+            tier = "verified"
+        elif completed_cnt >= 3 and score >= 60.0:
+            tier = "trusted"
+        else:
+            tier = "new"
+
+        return {
+            "user_id": uid,
+            "trust_score": score,
+            "tier": tier,
+            "completed_deals": completed_cnt,
+            "disputed_deals": disputed_cnt,
+            "avg_rating": avg_rating,
+            "ratings_count": ratings_cnt,
+            "recent_ratings": [
+                {
+                    "deal_id": r.get("deal_id"),
+                    "stars": int(r.get("stars") or 0),
+                    "comment": r.get("comment") or "",
+                    "rater_role": r.get("rater_role"),
+                }
+                for r in ratings[:3]
+            ],
+        }
+
+    async def _refresh_admin_trust_and_limit(self, admin_id: int) -> dict[str, Any] | None:
+        adm = await self.store.get_escrow_admin(admin_id)
+        if not adm:
+            return None
+        profile = await self.get_user_trust_profile(admin_id)
+        admin_deals = await self.store.list_deals(admin_id=admin_id, limit=500)
+        completed_cnt = sum(1 for d in admin_deals if d.get("status") == "completed")
+        disputed_cnt = sum(
+            1 for d in admin_deals if d.get("status") == "disputed" or bool(d.get("dispute_reason"))
+        )
+        progressive_cap = calculate_progressive_admin_limit(completed_cnt)
+        current_cap = float(adm.get("max_deal_amount") or DEFAULT_NEW_ADMIN_DEAL_LIMIT)
+        new_cap = max(current_cap, progressive_cap)
+        return await self.store.update_escrow_admin(
+            admin_id,
+            {
+                "completed_deals_count": completed_cnt,
+                "disputed_deals_count": disputed_cnt,
+                "trust_score": profile["trust_score"],
+                "avg_rating": profile["avg_rating"],
+                "ratings_count": profile["ratings_count"],
+                "max_deal_amount": _money(new_cap),
+            },
+        )
+
+    async def submit_deal_rating(
+        self,
+        *,
+        deal_id: str,
+        rater_id: int,
+        target_user_id: int,
+        stars: int,
+        comment: str = "",
+    ) -> dict[str, Any]:
+        """Buyer or Seller submits a 1-5 star rating + comment after a completed/refunded deal."""
+        deal = await self.store.get_deal(deal_id)
+        if not deal:
+            raise EscrowValidationError(f"Deal {deal_id} not found.")
+        if deal.get("status") not in ("completed", "refunded"):
+            raise EscrowValidationError("Ratings can only be submitted after a deal is completed or refunded.")
+
+        rid = int(rater_id)
+        tid = int(target_user_id)
+        buyer_id = int(deal["buyer_id"])
+        seller_id = int(deal["seller_id"])
+        admin_id = int(deal.get("assigned_admin_id") or 0)
+
+        if rid == buyer_id:
+            rater_role = "buyer"
+        elif rid == seller_id:
+            rater_role = "seller"
+        else:
+            raise EscrowPermissionError("Only the deal buyer or seller can submit a rating.")
+
+        if rid == tid:
+            raise EscrowValidationError("You cannot rate yourself.")
+        if tid == buyer_id:
+            target_role = "buyer"
+        elif tid == seller_id:
+            target_role = "seller"
+        elif admin_id and tid == admin_id:
+            target_role = "admin"
+        else:
+            raise EscrowValidationError("You can only rate the counterparty or the assigned escrow admin.")
+
+        s_val = int(stars)
+        if not (1 <= s_val <= 5):
+            raise EscrowValidationError("Rating stars must be between 1 and 5.")
+
+        existing = await self.store.list_ratings_for_deal(deal["id"])
+        if any(int(r["rater_id"]) == rid and int(r["target_user_id"]) == tid for r in existing):
+            raise EscrowValidationError("You have already rated this user for this deal.")
+
+        row = await self.store.create_rating(
+            {
+                "deal_id": deal["id"],
+                "rater_id": rid,
+                "rater_role": rater_role,
+                "target_user_id": tid,
+                "target_role": target_role,
+                "stars": s_val,
+                "comment": str(comment or "").strip()[:300] or None,
+            }
+        )
+        if target_role == "admin":
+            await self._refresh_admin_trust_and_limit(tid)
+        trust = await self.get_user_trust_profile(tid)
+        await self._audit(
+            actor_user_id=rid,
+            actor_role=rater_role,
+            action="submit_deal_rating",
+            entity_type="deal",
+            entity_id=deal["id"],
+            details={"target_user_id": tid, "target_role": target_role, "stars": s_val},
+        )
+        return {"ok": True, "rating": row, "target_trust": trust}
+
+    # -----------------------------------------------------------------------
+    # 8. Forwarded SMS / Notification Payment Auto-Match Suggestion (NO Auto-Approve)
+    # -----------------------------------------------------------------------
+
+    async def suggest_payment_match_from_sms(
+        self, *, admin_id: int, raw_text: str
+    ) -> dict[str, Any]:
+        """
+        Admin forwards bKash/Nagad SMS or notification text.
+        NexaPilot extracts TrxID + amount and matches against this admin's pending deals.
+        NEVER auto-approves — returns a suggestion so the admin presses Approve manually.
+        """
+        adm = await self.store.get_escrow_admin(admin_id)
+        if not adm and not self.is_owner(admin_id):
+            raise EscrowPermissionError("Only registered Escrow Admins or the Owner can use SMS payment matching.")
+
+        parsed = parse_bd_payment_sms(raw_text)
+        trx = parsed["trx_id"]
+        amt = parsed["amount"]
+        method = parsed["method"]
+
+        deals = (
+            await self.store.list_deals(limit=200)
+            if self.is_owner(admin_id) and not adm
+            else await self.store.list_deals(admin_id=admin_id, limit=200)
+        )
+        pending = [
+            d for d in deals if d.get("status") in ("awaiting_payment", "payment_submitted", "payment_partial")
+        ]
+
+        matched_deal: dict[str, Any] | None = None
+        match_status = "no_match"
+        amount_matches = False
+
+        # Priority 1: Exact TrxID match on a pending deal
+        if trx:
+            for d in pending:
+                if str(d.get("payment_trx_id") or "").upper() == trx:
+                    matched_deal = d
+                    expected = _money(d.get("buyer_total_payable") or d["amount"])
+                    if amt is not None and abs(amt - expected) <= 0.01:
+                        match_status = "exact_match"
+                        amount_matches = True
+                    elif amt is not None:
+                        match_status = "amount_mismatch"
+                        amount_matches = False
+                    else:
+                        match_status = "trx_match"
+                    break
+
+        # Priority 2: Unique exact amount match on awaiting_payment/payment_submitted deals
+        if matched_deal is None and amt is not None:
+            amt_hits = [
+                d for d in pending if abs(_money(d.get("buyer_total_payable") or d["amount"]) - amt) <= 0.01
+            ]
+            if len(amt_hits) == 1:
+                matched_deal = amt_hits[0]
+                match_status = "amount_match_suggested"
+                amount_matches = True
+
+        rec = await self.store.create_payment_match(
+            {
+                "admin_id": int(admin_id),
+                "raw_text": str(raw_text or "").strip()[:800],
+                "extracted_trx_id": trx,
+                "extracted_amount": amt,
+                "extracted_method": method,
+                "matched_deal_id": matched_deal["id"] if matched_deal else None,
+                "match_status": match_status,
+            }
+        )
+        await self._audit(
+            actor_user_id=admin_id,
+            actor_role="owner" if self.is_owner(admin_id) else "admin",
+            action="sms_payment_match_suggested",
+            entity_type="payment_match",
+            entity_id=str(matched_deal["id"]) if matched_deal else str(rec.get("id")),
+            details={
+                "trx_id": trx,
+                "amount": amt,
+                "method": method,
+                "match_status": match_status,
+                "auto_approved": False,
+            },
+        )
+        return {
+            "ok": True,
+            "extracted": parsed,
+            "matched_deal": matched_deal,
+            "match_status": match_status,
+            "amount_matches": amount_matches,
+            "requires_manual_approval": True,
+            "record": rec,
+        }
+
+    # -----------------------------------------------------------------------
+    # 9. Ledger / Accounting (Per-Admin Dashboard, Owner Summary, Daily Report)
     # -----------------------------------------------------------------------
 
     async def get_admin_dashboard(self, *, actor_id: int, admin_id: int) -> dict[str, Any]:
@@ -953,22 +1611,51 @@ class EscrowService:
         if not adm:
             raise EscrowValidationError("Escrow admin not found.")
         deals = await self.store.list_deals(admin_id=admin_id, limit=500)
+        today_str = _now_utc().strftime("%Y-%m-%d")
         completed = [d for d in deals if d.get("status") == "completed"]
         held = [d for d in deals if d.get("status") in FUNDS_HELD_STATUSES]
         active = [d for d in deals if d.get("status") in ACTIVE_DEAL_STATUSES]
+        today_deals = [d for d in deals if str(d.get("created_at") or "").startswith(today_str)]
+        today_completed = [d for d in completed if str(d.get("completed_at") or d.get("created_at") or "").startswith(today_str)]
+        trust = await self.get_user_trust_profile(admin_id)
         return {
             "admin_id": int(admin_id),
             "username": adm.get("username"),
+            "display_name": adm.get("display_name"),
             "status": adm.get("status"),
             "bkash_number": adm.get("bkash_number"),
             "nagad_number": adm.get("nagad_number"),
+            "max_deal_amount": float(adm.get("max_deal_amount") or DEFAULT_NEW_ADMIN_DEAL_LIMIT),
+            "trust_score": trust["trust_score"],
+            "trust_tier": trust["tier"],
+            "avg_rating": trust["avg_rating"],
+            "ratings_count": trust["ratings_count"],
             "total_deals": len(deals),
+            "today_deals": len(today_deals),
             "active_deals": len(active),
+            "pending_deals": len(active),
+            "pending_deals_list": [
+                {
+                    "id": d["id"],
+                    "status": d.get("status"),
+                    "amount": float(d.get("amount") or 0),
+                    "buyer_total_payable": float(d.get("buyer_total_payable") or d.get("amount") or 0),
+                    "fee_amount": float(d.get("fee_amount") or 0),
+                    "fee_payer": d.get("fee_payer") or "seller",
+                    "item_description": d.get("item_description"),
+                    "payment_trx_id": d.get("payment_trx_id"),
+                    "created_at": d.get("created_at"),
+                }
+                for d in active[:25]
+            ],
             "completed_deals": len(completed),
             "disputed_deals": sum(1 for d in deals if d.get("status") == "disputed"),
             "total_volume": _money(sum(float(d.get("amount") or 0) for d in completed)),
             "fee_earned": _money(sum(float(d.get("admin_fee_share") or 0) for d in completed)),
-            "funds_in_hand": _money(sum(float(d.get("amount") or 0) for d in held)),
+            "today_fee_earned": _money(sum(float(d.get("admin_fee_share") or 0) for d in today_completed)),
+            "funds_in_hand": _money(
+                sum(float(d.get("received_amount") or d.get("buyer_total_payable") or d.get("amount") or 0) for d in held)
+            ),
         }
 
     async def get_owner_summary(self, *, owner_id: int) -> dict[str, Any]:
@@ -983,10 +1670,13 @@ class EscrowService:
 
         completed = [d for d in all_deals if d.get("status") == "completed"]
         held = [d for d in all_deals if d.get("status") in FUNDS_HELD_STATUSES]
+        active = [d for d in all_deals if d.get("status") in ACTIVE_DEAL_STATUSES]
+        today_report = await self.get_daily_report(actor_id=owner_id)
         return {
             "total_admins": len(admins),
             "online_admins": sum(1 for a in admins if a.get("is_active") and a.get("status") == "online"),
             "total_deals": len(all_deals),
+            "pending_deals": len(active),
             "completed_deals": len(completed),
             "disputed_deals": sum(1 for d in all_deals if d.get("status") == "disputed"),
             "scammer_blocked_deals": sum(1 for d in all_deals if d.get("scammer_flagged")),
@@ -994,7 +1684,10 @@ class EscrowService:
             "total_fees": _money(sum(float(d.get("fee_amount") or 0) for d in completed)),
             "total_admin_fee_share": _money(sum(float(d.get("admin_fee_share") or 0) for d in completed)),
             "total_owner_fee_share": _money(sum(float(d.get("owner_fee_share") or 0) for d in completed)),
-            "total_funds_in_hand": _money(sum(float(d.get("amount") or 0) for d in held)),
+            "total_funds_in_hand": _money(
+                sum(float(d.get("received_amount") or d.get("buyer_total_payable") or d.get("amount") or 0) for d in held)
+            ),
+            "daily_report": today_report,
             "admins": per_admin,
         }
 
@@ -1020,5 +1713,7 @@ class EscrowService:
             "scammer_blocks": sum(1 for d in day_deals if d.get("scammer_flagged")),
             "completed_volume": _money(sum(float(d.get("amount") or 0) for d in completed)),
             "total_fees": _money(sum(float(d.get("fee_amount") or 0) for d in completed)),
+            "admin_fee_share": _money(sum(float(d.get("admin_fee_share") or 0) for d in completed)),
             "owner_fee_share": _money(sum(float(d.get("owner_fee_share") or 0) for d in completed)),
         }
+

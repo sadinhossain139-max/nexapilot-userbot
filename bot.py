@@ -133,6 +133,17 @@ class NexaPilotBot:
         self.agent_engine = agent_engine
         self.escrow_service = escrow_service
         self.moderation_service = moderation_service
+        self._escrow_cmd_router: Any = None
+        self._context_detector: Any = None
+        self._group_recent_msgs: dict[int, list[str]] = {}
+        if escrow_service is not None and moderation_service is not None:
+            from context_detector import ContextAwareDetector
+            from escrow_commands import EscrowSlashCommandRouter
+
+            self._escrow_cmd_router = EscrowSlashCommandRouter(
+                escrow_service=escrow_service, moderation_service=moderation_service
+            )
+            self._context_detector = ContextAwareDetector(store=escrow_service.store)
 
         self.client = BotClient(
             name="nexapilot_bot",
@@ -3910,63 +3921,249 @@ class NexaPilotBot:
             await self.edit_ui(cq, RichText().line(str(exc), icon="err"))
 
     async def _handle_group_moderation_message(self, message: BotMessage) -> None:
-        """Auto-detect flood/spam (delete + warn) and fake-admin impersonation in managed groups."""
+        """
+        Phase 1 + Phase 2 Group Engine:
+        - Slash commands (/deal, /warn, /mute, /ban, /scammer + Rose commands) with strict permission checks
+        - New-member welcome + captcha challenge
+        - Fake-admin impersonation + Link/Forward locks + Flood/Spam auto-warn
+        - #note lookup, @admin report, keyword filters, and Context-Aware Detection (Bangla/Banglish)
+        """
         if self.moderation_service is None or self.escrow_service is None:
             return
-        sender = getattr(message, "from_user", None)
         chat = getattr(message, "chat", None)
-        if not sender or not chat or getattr(sender, "is_bot", False):
+        if not chat:
+            return
+        gid = int(chat.id)
+
+        # 0. New chat members: Welcome + optional Captcha challenge
+        new_members = getattr(message, "new_chat_members", None) or []
+        if new_members:
+            try:
+                settings = await self.moderation_service.get_group_settings(gid)
+                for member in new_members:
+                    if getattr(member, "is_bot", False):
+                        continue
+                    m_name = getattr(member, "first_name", "") or "Member"
+                    w_txt = await self.moderation_service.format_welcome(
+                        group_chat_id=gid, member_name=m_name, group_title=getattr(chat, "title", "") or ""
+                    )
+                    if w_txt:
+                        await self.send_ui(gid, RichText().line(w_txt, icon="sparkles"))
+                    if settings.get("captcha_enabled"):
+                        ch = await self.moderation_service.create_captcha_challenge(
+                            group_chat_id=gid, user_id=int(member.id)
+                        )
+                        await self.send_ui(
+                            gid,
+                            RichText()
+                            .line(f"👋 স্বাগতম {m_name}! ভেরিফাই করতে উত্তর দিন: `/verify <উত্তর>`", icon="shield")
+                            .line(f"প্রশ্ন: {ch['question']}"),
+                        )
+            except Exception as exc:
+                logger.debug("New member welcome/captcha skipped: %s", exc)
+            return
+
+        sender = getattr(message, "from_user", None)
+        if not sender or getattr(sender, "is_bot", False):
             return
         uid = int(sender.id)
-        if self.moderation_service.is_owner(uid):
-            return
-        try:
-            # 1. Fake Admin Impersonation Check
-            admins = await self.escrow_service.store.list_escrow_admins(only_active=True)
-            display_name = " ".join(filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])).strip()
-            imp = self.moderation_service.check_fake_admin_impersonation(
-                user_id=uid,
-                display_name=display_name,
-                username=getattr(sender, "username", None),
-                registered_admins=admins,
-            )
-            if imp.get("is_impersonator"):
-                alert = RichText()
-                alert.line("FAKE ADMIN ALERT!", icon="warn")
-                alert.line(f"User {display_name} (@{getattr(sender, 'username', None) or 'none'} | ID: {uid})")
-                alert.line(str(imp.get("reason") or "Impersonating a registered escrow admin."))
-                try:
-                    await self.send_ui(int(chat.id), alert)
-                except Exception:
-                    pass
+        uname = getattr(sender, "username", None)
+        txt = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
 
-            # 2. Flood / Spam Auto-Delete + Warning
-            txt = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
-            spam = self.moderation_service.check_flood_spam(
-                group_chat_id=int(chat.id),
-                user_id=uid,
-                message_text=txt,
+        # 1. Phase 2 Slash Commands (/deal, /warn, /mute, /ban, /scammer, Rose commands)
+        if txt.startswith("/") and self._escrow_cmd_router is not None:
+            reply_msg = getattr(message, "reply_to_message", None)
+            reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
+            res = await self._escrow_cmd_router.execute(
+                chat_id=gid,
+                actor_id=uid,
+                actor_username=uname,
+                text=txt,
+                reply_to_user_id=int(reply_user.id) if reply_user else None,
+                reply_to_username=getattr(reply_user, "username", None) if reply_user else None,
+                reply_to_message_id=int(reply_msg.id) if reply_msg else None,
             )
-            if spam.get("is_spam"):
+            if res.get("handled"):
+                tg_act = res.get("telegram_action")
                 try:
-                    await self.client.delete_messages(int(chat.id), int(message.id))
-                except Exception:
-                    pass
-                w_res = await self.moderation_service.issue_warning(
-                    group_chat_id=int(chat.id),
-                    target_user_id=uid,
-                    target_username=getattr(sender, "username", None),
-                    reason=str(spam.get("reason") or "Flood/Spam"),
-                    issued_by=0,
-                    is_system=True,
+                    if tg_act == "ban" and res.get("target_user_id"):
+                        for target_gid in res.get("synced_group_ids") or [gid]:
+                            try:
+                                await self.client.ban_chat_member(int(target_gid), int(res["target_user_id"]))
+                            except Exception:
+                                pass
+                    elif tg_act == "pin" and res.get("message_id"):
+                        await self.client.pin_chat_message(gid, int(res["message_id"]))
+                    elif tg_act == "purge":
+                        cnt = int(res.get("count") or 10)
+                        msg_ids = [int(message.id) - i for i in range(cnt + 1) if int(message.id) - i > 0]
+                        if msg_ids:
+                            await self.client.delete_messages(gid, msg_ids)
+                except Exception as exc:
+                    logger.debug("Telegram action %s failed: %s", tg_act, exc)
+                if res.get("reply"):
+                    try:
+                        await self.send_ui(gid, RichText().line(str(res["reply"])))
+                    except Exception:
+                        pass
+                return
+
+        try:
+            is_owner = self.moderation_service.is_owner(uid)
+            is_adm_or_owner = await self.moderation_service.is_admin_or_owner(uid)
+
+            # 2. Fake Admin Impersonation Check (non-owners)
+            if not is_owner:
+                admins = await self.escrow_service.store.list_escrow_admins(only_active=True)
+                display_name = " ".join(
+                    filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
+                ).strip()
+                imp = self.moderation_service.check_fake_admin_impersonation(
+                    user_id=uid,
+                    display_name=display_name,
+                    username=uname,
+                    registered_admins=admins,
                 )
-                r_warn = RichText()
-                r_warn.line(f"Auto-Warning #{w_res['warning_number']} ({w_res['punishment']})", icon="warn")
-                r_warn.line(f"User {uid}: {spam.get('reason')}")
-                try:
-                    await self.send_ui(int(chat.id), r_warn)
-                except Exception:
-                    pass
+                if imp.get("is_impersonator"):
+                    alert = RichText()
+                    alert.line("FAKE ADMIN ALERT!", icon="warn")
+                    alert.line(f"User {display_name} (@{uname or 'none'} | ID: {uid})")
+                    alert.line(str(imp.get("reason") or "Impersonating a registered escrow admin."))
+                    try:
+                        await self.send_ui(gid, alert)
+                    except Exception:
+                        pass
+
+                # 3. Link Lock & Forward Lock (Rose replacement)
+                is_fwd = bool(
+                    getattr(message, "forward_date", None)
+                    or getattr(message, "forward_from", None)
+                    or getattr(message, "forward_from_chat", None)
+                )
+                lock_res = await self.moderation_service.check_locks(
+                    group_chat_id=gid, user_id=uid, text=txt, is_forwarded=is_fwd
+                )
+                if lock_res.get("violated"):
+                    try:
+                        await self.client.delete_messages(gid, int(message.id))
+                    except Exception:
+                        pass
+                    w_res = await self.moderation_service.issue_warning(
+                        group_chat_id=gid,
+                        target_user_id=uid,
+                        target_username=uname,
+                        reason=str(lock_res.get("reason") or lock_res.get("lock_type")),
+                        issued_by=0,
+                        is_system=True,
+                    )
+                    try:
+                        await self.send_ui(
+                            gid,
+                            RichText().line(
+                                f"🔒 {lock_res.get('reason')} (Warning #{w_res['warning_number']})", icon="warn"
+                            ),
+                        )
+                    except Exception:
+                        pass
+                    return
+
+                # 4. Flood / Spam Auto-Delete + Warning
+                spam = self.moderation_service.check_flood_spam(
+                    group_chat_id=gid, user_id=uid, message_text=txt
+                )
+                if spam.get("is_spam"):
+                    try:
+                        await self.client.delete_messages(gid, int(message.id))
+                    except Exception:
+                        pass
+                    w_res = await self.moderation_service.issue_warning(
+                        group_chat_id=gid,
+                        target_user_id=uid,
+                        target_username=uname,
+                        reason=str(spam.get("reason") or "Flood/Spam"),
+                        issued_by=0,
+                        is_system=True,
+                    )
+                    r_warn = RichText()
+                    r_warn.line(f"Auto-Warning #{w_res['warning_number']} ({w_res['punishment']})", icon="warn")
+                    r_warn.line(f"User {uid}: {spam.get('reason')}")
+                    try:
+                        await self.send_ui(gid, r_warn)
+                    except Exception:
+                        pass
+                    return
+
+            # 5. #note lookup & @admin report
+            if txt.startswith("#") and len(txt.split()) == 1:
+                note = await self.moderation_service.get_note(group_chat_id=gid, note_name=txt)
+                if note:
+                    await self.send_ui(gid, RichText().line(str(note["content"])))
+                    return
+
+            if "@admin" in txt.lower():
+                reply_msg = getattr(message, "reply_to_message", None)
+                reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
+                rep = await self.moderation_service.report_to_admins(
+                    group_chat_id=gid,
+                    reporter_id=uid,
+                    reported_user_id=int(reply_user.id) if reply_user else None,
+                    reason=txt[:250],
+                    message_id=int(reply_msg.id) if reply_msg else int(message.id),
+                )
+                await self.send_ui(gid, RichText().line("📣 রিপোর্টটি এডমিনদের কাছে পাঠানো হয়েছে।", icon="ok"))
+                for aid in rep.get("notify_admin_ids") or []:
+                    try:
+                        await self.send_ui(
+                            int(aid),
+                            RichText().line(f"🚨 Group {gid} @admin report from {uid}: {txt[:200]}", icon="warn"),
+                        )
+                    except Exception:
+                        pass
+                return
+
+            # 6. Context-Aware Text Detection (Bangla/Banglish/English + deal-state aware)
+            recent = self._group_recent_msgs.setdefault(gid, [])
+            if self._context_detector is not None and txt:
+                settings = await self.moderation_service.get_group_settings(gid)
+                if settings.get("context_ai_enabled", True):
+                    user_deals = await self.escrow_service.store.list_deals(user_id=uid, limit=10)
+                    sender_role = "owner" if is_owner else ("admin" if is_adm_or_owner else "member")
+                    decision = await self._context_detector.analyze(
+                        group_chat_id=gid,
+                        sender_id=uid,
+                        sender_role=sender_role,
+                        text=txt,
+                        active_deals=user_deals,
+                        recent_messages=recent,
+                    )
+                    if decision.should_reply and decision.reply_text:
+                        await self.send_ui(gid, RichText().line(decision.reply_text))
+                        if decision.notify_admin_id:
+                            try:
+                                await self.send_ui(
+                                    int(decision.notify_admin_id),
+                                    RichText().line(
+                                        f"🔔 ডিল {decision.deal_id}: ক্রেতা পেমেন্ট চেক করতে বলেছে। TrxID যাচাই করে নিজে Approve করুন।",
+                                        icon="info",
+                                    ),
+                                )
+                            except Exception:
+                                pass
+                        recent.append(txt[:200])
+                        if len(recent) > 10:
+                            del recent[:-10]
+                        return
+
+            if txt:
+                recent.append(txt[:200])
+                if len(recent) > 10:
+                    del recent[:-10]
+
+            # 7. Rose Keyword Filter auto-reply (fallback after context detector)
+            if txt:
+                flt = await self.moderation_service.match_keyword_filter(group_chat_id=gid, text=txt)
+                if flt:
+                    await self.send_ui(gid, RichText().line(str(flt["reply_text"])))
         except Exception as exc:
             logger.debug("Group moderation check skipped: %s", exc)
 

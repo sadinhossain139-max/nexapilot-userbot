@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,8 @@ FLOOD_WINDOW_SECONDS = 8.0
 FLOOD_MAX_MESSAGES = 5
 DUPLICATE_SPAM_WINDOW_SECONDS = 20.0
 DUPLICATE_SPAM_THRESHOLD = 3
+CAPTCHA_TTL_MINUTES = 5
+LINK_RE = re.compile(r"(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+)", re.IGNORECASE)
 
 
 def _now_utc() -> datetime:
@@ -566,3 +569,416 @@ class GroupModerationService:
                         "reason": f"Username '@{username}' closely mimics escrow admin '@{adm.get('username')}'",
                     }
         return {"is_impersonator": False, "impersonated_admin": None, "reason": None}
+
+    # -----------------------------------------------------------------------
+    # 6. Phase 2 Rose-Replacement Features (Welcome, Rules, Notes, Filters, Locks, Captcha, @admin, Purge/Pin)
+    # -----------------------------------------------------------------------
+
+    async def is_admin_or_owner(self, user_id: int) -> bool:
+        if self.is_owner(user_id):
+            return True
+        adm = await self.store.get_escrow_admin(user_id)
+        return bool(adm and adm.get("is_active", True))
+
+    async def get_group_settings(self, group_chat_id: int) -> dict[str, Any]:
+        row = await self.store.get_group_settings(group_chat_id)
+        if row:
+            return row
+        return {
+            "group_chat_id": int(group_chat_id),
+            "welcome_text": None,
+            "rules_text": None,
+            "antiflood_enabled": True,
+            "antiflood_limit": FLOOD_MAX_MESSAGES,
+            "antiflood_window_sec": int(FLOOD_WINDOW_SECONDS),
+            "link_lock": False,
+            "forward_lock": False,
+            "captcha_enabled": False,
+            "federation_id": None,
+            "context_ai_enabled": True,
+        }
+
+    async def update_group_settings(
+        self, *, group_chat_id: int, actor_id: int, **fields: Any
+    ) -> dict[str, Any]:
+        role = await self._require_admin_or_owner(actor_id, "update_group_settings")
+        allowed_keys = {
+            "welcome_text",
+            "rules_text",
+            "antiflood_enabled",
+            "antiflood_limit",
+            "antiflood_window_sec",
+            "link_lock",
+            "forward_lock",
+            "captcha_enabled",
+            "context_ai_enabled",
+        }
+        clean = {k: v for k, v in fields.items() if k in allowed_keys}
+        if not clean:
+            raise EscrowValidationError("No valid group settings fields supplied.")
+        clean["updated_by"] = int(actor_id)
+        row = await self.store.upsert_group_settings(group_chat_id, clean)
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="update_group_settings",
+            entity_type="group_settings",
+            entity_id=str(group_chat_id),
+            details={"updated_keys": sorted(clean.keys())},
+        )
+        return row
+
+    async def set_welcome(self, *, group_chat_id: int, actor_id: int, text: str) -> dict[str, Any]:
+        return await self.update_group_settings(
+            group_chat_id=group_chat_id, actor_id=actor_id, welcome_text=str(text or "").strip()[:1500]
+        )
+
+    async def set_rules(self, *, group_chat_id: int, actor_id: int, text: str) -> dict[str, Any]:
+        return await self.update_group_settings(
+            group_chat_id=group_chat_id, actor_id=actor_id, rules_text=str(text or "").strip()[:2000]
+        )
+
+    async def format_welcome(self, *, group_chat_id: int, member_name: str, group_title: str = "") -> str | None:
+        settings = await self.get_group_settings(group_chat_id)
+        tpl = settings.get("welcome_text")
+        if not tpl:
+            return None
+        return (
+            str(tpl)
+            .replace("{name}", member_name or "Member")
+            .replace("{group}", group_title or "Group")
+        )
+
+    # -- Notes (/save, #note, /notes) --
+
+    async def save_note(
+        self, *, group_chat_id: int, actor_id: int, note_name: str, content: str
+    ) -> dict[str, Any]:
+        role = await self._require_admin_or_owner(actor_id, "save_note")
+        nm = re.sub(r"[^a-zA-Z0-9_\u0980-\u09FF-]", "", str(note_name or "").strip().lstrip("#")).lower()
+        body = str(content or "").strip()[:2000]
+        if not nm or not body:
+            raise EscrowValidationError("Both note_name and content are required.")
+        row = await self.store.upsert_group_note(
+            {"group_chat_id": int(group_chat_id), "note_name": nm, "content": body, "created_by": int(actor_id)}
+        )
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="save_note",
+            entity_type="group_note",
+            entity_id=f"{group_chat_id}:{nm}",
+        )
+        return row
+
+    async def get_note(self, *, group_chat_id: int, note_name: str) -> dict[str, Any] | None:
+        nm = str(note_name or "").strip().lstrip("#").lower()
+        if not nm:
+            return None
+        return await self.store.get_group_note(group_chat_id, nm)
+
+    async def list_notes(self, group_chat_id: int) -> list[dict[str, Any]]:
+        return await self.store.list_group_notes(group_chat_id)
+
+    async def delete_note(self, *, group_chat_id: int, actor_id: int, note_name: str) -> bool:
+        role = await self._require_admin_or_owner(actor_id, "delete_note")
+        nm = str(note_name or "").strip().lstrip("#").lower()
+        ok = await self.store.delete_group_note(group_chat_id, nm)
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="delete_note",
+            entity_type="group_note",
+            entity_id=f"{group_chat_id}:{nm}",
+            details={"deleted": ok},
+        )
+        return ok
+
+    # -- Keyword Filters (/filter, /stopfilter) --
+
+    async def add_filter(
+        self, *, group_chat_id: int, actor_id: int, keyword: str, reply_text: str
+    ) -> dict[str, Any]:
+        role = await self._require_admin_or_owner(actor_id, "add_filter")
+        kw = str(keyword or "").strip().lower()[:80]
+        rep = str(reply_text or "").strip()[:1500]
+        if not kw or not rep:
+            raise EscrowValidationError("Both keyword and reply_text are required.")
+        row = await self.store.upsert_group_filter(
+            {"group_chat_id": int(group_chat_id), "keyword": kw, "reply_text": rep, "created_by": int(actor_id)}
+        )
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="add_filter",
+            entity_type="group_filter",
+            entity_id=f"{group_chat_id}:{kw}",
+        )
+        return row
+
+    async def remove_filter(self, *, group_chat_id: int, actor_id: int, keyword: str) -> bool:
+        role = await self._require_admin_or_owner(actor_id, "remove_filter")
+        kw = str(keyword or "").strip().lower()
+        ok = await self.store.delete_group_filter(group_chat_id, kw)
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="remove_filter",
+            entity_type="group_filter",
+            entity_id=f"{group_chat_id}:{kw}",
+            details={"deleted": ok},
+        )
+        return ok
+
+    async def match_keyword_filter(self, *, group_chat_id: int, text: str) -> dict[str, Any] | None:
+        low = str(text or "").strip().lower()
+        if not low:
+            return None
+        filters = await self.store.list_group_filters(group_chat_id, only_active=True)
+        for flt in filters:
+            kw = str(flt.get("keyword") or "").lower()
+            if kw and re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", low):
+                return flt
+        return None
+
+    # -- Link Lock & Forward Lock --
+
+    async def check_locks(
+        self,
+        *,
+        group_chat_id: int,
+        user_id: int,
+        text: str = "",
+        is_forwarded: bool = False,
+    ) -> dict[str, Any]:
+        """Check group link_lock and forward_lock. Admins and Owner are exempt."""
+        if await self.is_admin_or_owner(user_id):
+            return {"violated": False, "lock_type": None, "action": None}
+        settings = await self.get_group_settings(group_chat_id)
+        if settings.get("forward_lock") and is_forwarded:
+            return {
+                "violated": True,
+                "lock_type": "forward_lock",
+                "action": "delete_and_warn",
+                "reason": "Forwarded messages are locked in this group.",
+            }
+        if settings.get("link_lock") and text and LINK_RE.search(text):
+            return {
+                "violated": True,
+                "lock_type": "link_lock",
+                "action": "delete_and_warn",
+                "reason": "External links are locked in this group.",
+            }
+        return {"violated": False, "lock_type": None, "action": None}
+
+    # -- New Member Captcha / Verify --
+
+    async def create_captcha_challenge(self, *, group_chat_id: int, user_id: int) -> dict[str, Any]:
+        a = secrets.randbelow(8) + 2
+        b = secrets.randbelow(8) + 2
+        ans = str(a + b)
+        question = f"{a} + {b} = ?"
+        expires_at = (_now_utc() + timedelta(minutes=CAPTCHA_TTL_MINUTES)).isoformat()
+        row = await self.store.create_captcha(
+            {
+                "group_chat_id": int(group_chat_id),
+                "user_id": int(user_id),
+                "question": question,
+                "expected_answer": ans,
+                "status": "pending",
+                "expires_at": expires_at,
+            }
+        )
+        return row
+
+    async def verify_captcha_answer(
+        self, *, group_chat_id: int, user_id: int, answer: str, now: datetime | None = None
+    ) -> dict[str, Any]:
+        pending = await self.store.get_pending_captcha(group_chat_id, user_id)
+        if not pending:
+            return {"ok": False, "status": "no_challenge", "verified": False}
+        ref_now = now or _now_utc()
+        exp = _parse_iso(pending.get("expires_at"))
+        if exp is not None and exp <= ref_now:
+            await self.store.update_captcha(int(pending["id"]), {"status": "expired"})
+            return {"ok": False, "status": "expired", "verified": False}
+        norm_ans = str(answer or "").translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")).strip()
+        if norm_ans == str(pending.get("expected_answer") or "").strip():
+            updated = await self.store.update_captcha(int(pending["id"]), {"status": "verified"})
+            await self._audit(
+                actor_user_id=user_id,
+                actor_role="user",
+                action="captcha_verified",
+                entity_type="captcha",
+                entity_id=str(pending["id"]),
+                details={"group_chat_id": int(group_chat_id)},
+            )
+            return {"ok": True, "status": "verified", "verified": True, "challenge": updated}
+        return {"ok": False, "status": "wrong_answer", "verified": False}
+
+    # -- @admin Report, Purge & Pin Authorization --
+
+    async def report_to_admins(
+        self,
+        *,
+        group_chat_id: int,
+        reporter_id: int,
+        reported_user_id: int | None = None,
+        reason: str = "",
+        message_id: int | None = None,
+    ) -> dict[str, Any]:
+        admins = await self.store.list_escrow_admins(only_active=True)
+        notify_ids = sorted({int(a["telegram_user_id"]) for a in admins} | set(self._owner_ids))
+        await self._audit(
+            actor_user_id=reporter_id,
+            actor_role="user",
+            action="admin_report",
+            entity_type="group",
+            entity_id=str(group_chat_id),
+            details={
+                "reported_user_id": reported_user_id,
+                "message_id": message_id,
+                "reason": str(reason or "@admin report").strip()[:300],
+            },
+        )
+        return {"ok": True, "notify_admin_ids": notify_ids, "group_chat_id": int(group_chat_id)}
+
+    async def authorize_purge(self, *, group_chat_id: int, actor_id: int, count: int) -> dict[str, Any]:
+        role = await self._require_admin_or_owner(actor_id, "purge_messages")
+        c = max(1, min(200, int(count)))
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="purge_messages",
+            entity_type="group",
+            entity_id=str(group_chat_id),
+            details={"count": c},
+        )
+        return {"ok": True, "authorized": True, "count": c}
+
+    async def authorize_pin(self, *, group_chat_id: int, actor_id: int, message_id: int) -> dict[str, Any]:
+        role = await self._require_admin_or_owner(actor_id, "pin_message")
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="pin_message",
+            entity_type="group",
+            entity_id=str(group_chat_id),
+            details={"message_id": int(message_id)},
+        )
+        return {"ok": True, "authorized": True, "message_id": int(message_id)}
+
+    # -----------------------------------------------------------------------
+    # 7. Federation Cross-Group Scammer Ban Sync
+    # -----------------------------------------------------------------------
+
+    async def create_federation(self, *, owner_id: int, name: str) -> dict[str, Any]:
+        """OWNER-ONLY: Create a federation for cross-group scammer ban sync."""
+        self._require_owner(owner_id, "create_federation")
+        clean_name = str(name or "").strip()[:100]
+        if not clean_name:
+            raise EscrowValidationError("Federation name is required.")
+        fid = f"FED-{secrets.token_hex(3).upper()}"
+        row = await self.store.create_federation(
+            {"id": fid, "name": clean_name, "owner_id": int(owner_id), "linked_group_ids": []}
+        )
+        await self._audit(
+            actor_user_id=owner_id,
+            actor_role="owner",
+            action="create_federation",
+            entity_type="federation",
+            entity_id=fid,
+            details={"name": clean_name},
+        )
+        return row
+
+    async def link_group_to_federation(
+        self, *, owner_id: int, federation_id: str, group_chat_id: int
+    ) -> dict[str, Any]:
+        """OWNER-ONLY: Link a Telegram group to a federation so scammer bans sync automatically."""
+        self._require_owner(owner_id, "link_group_to_federation")
+        fed = await self.store.get_federation(federation_id)
+        if not fed:
+            raise EscrowValidationError(f"Federation '{federation_id}' not found.")
+        gid = int(group_chat_id)
+        groups = [int(x) for x in (fed.get("linked_group_ids") or [])]
+        if gid not in groups:
+            groups.append(gid)
+        updated = await self.store.update_federation(federation_id, {"linked_group_ids": groups})
+        await self.store.upsert_group_settings(gid, {"federation_id": federation_id, "updated_by": int(owner_id)})
+        await self._audit(
+            actor_user_id=owner_id,
+            actor_role="owner",
+            action="link_group_to_federation",
+            entity_type="federation",
+            entity_id=federation_id,
+            details={"group_chat_id": gid},
+        )
+        return updated or fed
+
+    async def federation_ban_scammer(
+        self,
+        *,
+        actor_id: int,
+        source_group_id: int,
+        target_user_id: int,
+        reason: str,
+        evidence: str = "",
+        target_username: str | None = None,
+        wallet_numbers: Iterable[str] = (),
+        add_to_scammer_registry: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Ban a scammer in source_group_id AND automatically propagate the ban across all groups
+        linked to the same federation (plus register in scammer_registry).
+        """
+        role = await self._require_admin_or_owner(actor_id, "federation_ban_scammer")
+        settings = await self.get_group_settings(source_group_id)
+        fed_id = settings.get("federation_id")
+        target_groups = [int(source_group_id)]
+        if fed_id:
+            fed = await self.store.get_federation(fed_id)
+            if fed:
+                for g in fed.get("linked_group_ids") or []:
+                    if int(g) not in target_groups:
+                        target_groups.append(int(g))
+
+        bans_created: list[dict[str, Any]] = []
+        for gid in target_groups:
+            b = await self.ban_user(
+                group_chat_id=gid,
+                target_user_id=target_user_id,
+                reason=f"[FedSync] {reason}" if gid != int(source_group_id) else reason,
+                evidence=evidence,
+                banned_by=actor_id,
+                target_username=target_username,
+            )
+            bans_created.append(b)
+
+        scammer_row = None
+        if add_to_scammer_registry:
+            scammer_row = await self.add_scammer(
+                actor_id=actor_id,
+                telegram_user_id=target_user_id,
+                usernames=[target_username] if target_username else [],
+                wallet_numbers=wallet_numbers,
+                scam_pattern=reason,
+                evidence=evidence,
+            )
+
+        await self._audit(
+            actor_user_id=actor_id,
+            actor_role=role,
+            action="federation_ban_sync",
+            entity_type="federation",
+            entity_id=str(fed_id or source_group_id),
+            details={"target_user_id": int(target_user_id), "synced_groups": target_groups},
+        )
+        return {
+            "ok": True,
+            "federation_id": fed_id,
+            "synced_group_ids": target_groups,
+            "bans": bans_created,
+            "scammer": scammer_row,
+        }
+

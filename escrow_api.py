@@ -74,6 +74,7 @@ class CreateDealReq(BaseModel):
     item_description: str = Field(..., min_length=2, max_length=400)
     amount: float = Field(..., gt=0)
     fee_amount: float | None = Field(None, ge=0)
+    fee_payer: str = Field("seller")
     preferred_admin_id: int | None = None
     buyer_wallet: str | None = None
     seller_wallet: str | None = None
@@ -88,6 +89,8 @@ class SubmitPaymentReq(BaseModel):
 class ReviewPaymentReq(BaseModel):
     approve: bool
     reason: str = ""
+    received_amount: float | None = Field(None, gt=0)
+    confirm_overpayment: bool = False
 
 
 class ReleaseFundsReq(BaseModel):
@@ -96,6 +99,23 @@ class ReleaseFundsReq(BaseModel):
 
 class DisputeReq(BaseModel):
     reason: str = Field(..., min_length=2, max_length=400)
+
+
+class RateDealReq(BaseModel):
+    target_user_id: int
+    stars: int = Field(..., ge=1, le=5)
+    comment: str = Field("", max_length=300)
+
+
+class DisputeVoteReq(BaseModel):
+    decision: str = Field(..., pattern="^(release|refund|partial)$")
+    reason: str = Field(..., min_length=2, max_length=400)
+    partial_buyer_amount: float | None = Field(None, ge=0)
+    partial_seller_amount: float | None = Field(None, ge=0)
+
+
+class PaymentSuggestReq(BaseModel):
+    raw_text: str = Field(..., min_length=4, max_length=800)
 
 
 class ScammerAddReq(BaseModel):
@@ -228,6 +248,7 @@ async def api_create_deal(
             item_description=payload.item_description,
             amount=payload.amount,
             fee_amount=payload.fee_amount,
+            fee_payer=payload.fee_payer,
             preferred_admin_id=payload.preferred_admin_id,
             buyer_wallet=payload.buyer_wallet,
             seller_wallet=payload.seller_wallet,
@@ -283,6 +304,8 @@ async def api_review_payment(
             admin_id=user["owner_user_id"],
             approve=payload.approve,
             reason=payload.reason,
+            received_amount=payload.received_amount,
+            confirm_overpayment=payload.confirm_overpayment,
         )
     except Exception as exc:
         _raise_http(exc)
@@ -342,6 +365,107 @@ async def api_open_dispute(
         )
     except Exception as exc:
         _raise_http(exc)
+
+
+@router.post("/deals/{deal_id}/rate")
+async def api_rate_deal(
+    deal_id: str,
+    payload: RateDealReq,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    esc, _ = _get_services()
+    try:
+        return await esc.submit_deal_rating(
+            deal_id=deal_id,
+            rater_id=user["owner_user_id"],
+            target_user_id=payload.target_user_id,
+            stars=payload.stars,
+            comment=payload.comment,
+        )
+    except Exception as exc:
+        _raise_http(exc)
+
+
+@router.post("/deals/{deal_id}/dispute-vote")
+async def api_cast_dispute_vote(
+    deal_id: str,
+    payload: DisputeVoteReq,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    esc, _ = _get_services()
+    try:
+        return await esc.cast_dispute_vote(
+            deal_id=deal_id,
+            voter_id=user["owner_user_id"],
+            decision=payload.decision,
+            reason=payload.reason,
+            partial_buyer_amount=payload.partial_buyer_amount,
+            partial_seller_amount=payload.partial_seller_amount,
+        )
+    except Exception as exc:
+        _raise_http(exc)
+
+
+@router.get("/deals/{deal_id}/dispute-votes")
+async def api_list_dispute_votes(
+    deal_id: str,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    esc, _ = _get_services()
+    uid = user["owner_user_id"]
+    is_adm = (await esc.store.get_escrow_admin(uid)) is not None
+    if not esc.is_owner(uid) and not is_adm:
+        raise HTTPException(status_code=403, detail="Admin or Owner permission required.")
+    votes = await esc.store.list_dispute_votes(deal_id)
+    return {"deal_id": deal_id.upper(), "votes": votes}
+
+
+@router.get("/trust/{target_user_id}")
+async def api_user_trust_profile(
+    target_user_id: int,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    esc, _ = _get_services()
+    return await esc.get_user_trust_profile(target_user_id)
+
+
+@router.post("/payment-suggest")
+async def api_suggest_payment_match(
+    payload: PaymentSuggestReq,
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    esc, _ = _get_services()
+    try:
+        return await esc.suggest_payment_match_from_sms(
+            admin_id=user["owner_user_id"], raw_text=payload.raw_text
+        )
+    except Exception as exc:
+        _raise_http(exc)
+
+
+@router.get("/dashboard")
+async def api_escrow_miniapp_dashboard(
+    user: dict[str, Any] = Depends(get_verified_user),
+) -> dict[str, Any]:
+    """Role-aware Mini App Escrow Dashboard: Owner sees all-admins summary + daily report; Admin sees own stats + pending deals."""
+    esc, _ = _get_services()
+    uid = user["owner_user_id"]
+    is_owner = esc.is_owner(uid)
+    adm = await esc.store.get_escrow_admin(uid)
+    if not is_owner and not adm:
+        trust = await esc.get_user_trust_profile(uid)
+        my_deals = await esc.store.list_deals(user_id=uid, limit=25)
+        return {"role": "user", "trust": trust, "my_deals": my_deals}
+
+    resp: dict[str, Any] = {"role": "owner" if is_owner else "admin"}
+    if adm:
+        resp["admin_dashboard"] = await esc.get_admin_dashboard(actor_id=uid, admin_id=uid)
+    if is_owner:
+        resp["owner_summary"] = await esc.get_owner_summary(owner_id=uid)
+        resp["daily_report"] = resp["owner_summary"].get("daily_report")
+    elif adm:
+        resp["daily_report"] = await esc.get_daily_report(actor_id=uid)
+    return resp
 
 
 # -- Ledger & Reports --

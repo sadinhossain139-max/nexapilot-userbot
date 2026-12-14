@@ -201,6 +201,7 @@
       { id: "account", label: "Account", icon: "account" },
       { id: "campaigns", label: "Auto Post", icon: "megaphone" },
       { id: "templates", label: "Messages", icon: "template" },
+      { id: "escrow", label: "Escrow", icon: "shield" },
       { id: "plans", label: "Plans", icon: "crown" },
     ];
     inner.innerHTML = tabs
@@ -306,6 +307,7 @@
     else if (state.tab === "account") renderAccount();
     else if (state.tab === "campaigns") renderCampaignsTab();
     else if (state.tab === "templates") renderTemplatesTab();
+    else if (state.tab === "escrow") renderEscrowTab();
     else if (state.tab === "plans") renderPlansTab();
     else if (state.tab === "agent") renderAgentTab();
   }
@@ -2254,6 +2256,120 @@
         }
       });
     });
+  }
+
+  // =========================================================================
+  // PHASE 2: ESCROW DASHBOARD TAB (Admin Ledger + Owner Summary + SMS Match)
+  // =========================================================================
+
+  async function renderEscrowTab() {
+    const root = $("app-root");
+    root.innerHTML = `<div class="skeleton" style="height:120px;margin-bottom:12px;"></div><div class="kpi-grid"><div class="skeleton" style="height:84px;"></div><div class="skeleton" style="height:84px;"></div></div>`;
+    try {
+      const data = await api("/escrow/dashboard");
+      const role = data.role || "user";
+      const adm = data.admin_dashboard || null;
+      const own = data.owner_summary || null;
+      const daily = data.daily_report || null;
+      let html = `<div class="section-head" style="margin-bottom:12px;"><div><h2 style="margin:0;font-size:18px;">Escrow Dashboard</h2><div style="font-size:12px;color:var(--text-muted);">Role: ${esc(role.toUpperCase())} • Fee: ≤1,000৳ = 20৳, &gt;1,000৳ = 2%</div></div><button id="btn-escrow-refresh" class="btn btn-ghost btn-sm" type="button">${I("refresh", 14)} Refresh</button></div>`;
+
+      if (adm) {
+        html += `
+          <div class="kpi-grid" style="margin-bottom:14px;">
+            <div class="kpi-card"><div class="kpi-label">Today's Deals</div><div class="kpi-value">${adm.today_deals || 0}</div><div class="kpi-sub">Total: ${adm.total_deals || 0}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Fee Earned</div><div class="kpi-value">${Number(adm.fee_earned || 0).toFixed(0)}৳</div><div class="kpi-sub">Today: ${Number(adm.today_fee_earned || 0).toFixed(0)}৳</div></div>
+            <div class="kpi-card"><div class="kpi-label">Funds in Hand</div><div class="kpi-value">${Number(adm.funds_in_hand || 0).toFixed(0)}৳</div><div class="kpi-sub">Limit: ${Number(adm.max_deal_amount || 0).toFixed(0)}৳</div></div>
+            <div class="kpi-card"><div class="kpi-label">Pending Deals</div><div class="kpi-value">${adm.pending_deals || 0}</div><div class="kpi-sub">Trust: ${adm.trust_score || 50}/100 ★${adm.avg_rating || 0}</div></div>
+          </div>
+          <div class="card" style="margin-bottom:14px;">
+            <div style="font-weight:700;margin-bottom:8px;">SMS / Notification Payment Matcher</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Forward or paste bKash/Nagad SMS text to match a pending deal. Final Approve is always manual.</div>
+            <textarea id="escrow-sms-input" class="input" rows="2" placeholder="Paste bKash/Nagad SMS (TrxID + Tk amount)..."></textarea>
+            <button id="btn-escrow-sms-match" class="btn btn-blue btn-full" style="margin-top:8px;" type="button">Match Payment SMS</button>
+            <div id="escrow-sms-result" style="margin-top:8px;font-size:12px;"></div>
+          </div>`;
+
+        const pendingList = adm.pending_deals_list || [];
+        html += `<div class="card" style="margin-bottom:14px;"><div style="font-weight:700;margin-bottom:8px;">Pending Deals (${pendingList.length})</div>`;
+        if (!pendingList.length) {
+          html += `<div style="font-size:12px;color:var(--text-muted);">No pending deals right now.</div>`;
+        } else {
+          html += pendingList.map((d) => `
+            <div style="padding:8px 0;border-bottom:1px solid var(--border);">
+              <div style="display:flex;justify-content:space-between;font-weight:600;font-size:13px;">
+                <span>${esc(d.id)} • ${esc(d.item_description || "")}</span>
+                <span>${Number(d.buyer_total_payable || d.amount || 0).toFixed(0)}৳</span>
+              </div>
+              <div style="font-size:11px;color:var(--text-muted);">Status: ${esc(d.status)} • Fee: ${Number(d.fee_amount || 0).toFixed(0)}৳ (${esc(d.fee_payer || "seller")})${d.payment_trx_id ? ` • TrxID: ${esc(d.payment_trx_id)}` : ""}</div>
+            </div>`).join("");
+        }
+        html += `</div>`;
+      }
+
+      if (own) {
+        html += `
+          <div class="card" style="margin-bottom:14px;">
+            <div style="font-weight:700;margin-bottom:10px;">Owner Summary (All Admins)</div>
+            <div class="kpi-grid">
+              <div class="kpi-card"><div class="kpi-label">Total Volume</div><div class="kpi-value">${Number(own.total_volume || 0).toFixed(0)}৳</div><div class="kpi-sub">Done: ${own.completed_deals || 0}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Owner Fee Share</div><div class="kpi-value">${Number(own.total_owner_fee_share || 0).toFixed(0)}৳</div><div class="kpi-sub">Total Fee: ${Number(own.total_fees || 0).toFixed(0)}৳</div></div>
+              <div class="kpi-card"><div class="kpi-label">Total Held</div><div class="kpi-value">${Number(own.total_funds_in_hand || 0).toFixed(0)}৳</div><div class="kpi-sub">Disputes: ${own.disputed_deals || 0}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Online Admins</div><div class="kpi-value">${own.online_admins || 0}/${own.total_admins || 0}</div><div class="kpi-sub">Scam Blocks: ${own.scammer_blocked_deals || 0}</div></div>
+            </div>
+            ${daily ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--text-muted);">Today (${esc(daily.date)}): Created ${daily.deals_created} • Completed ${daily.deals_completed} • Volume ${Number(daily.completed_volume || 0).toFixed(0)}৳ • Fees ${Number(daily.total_fees || 0).toFixed(0)}৳</div>` : ""}
+          </div>
+          <div class="card" style="margin-bottom:14px;">
+            <div style="font-weight:700;margin-bottom:8px;">Per-Admin Breakdown</div>
+            ${(own.admins || []).map((a) => `
+              <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px;">
+                <div style="display:flex;justify-content:space-between;font-weight:600;">
+                  <span>${esc(a.display_name || a.username || a.admin_id)} (${esc(a.status)})</span>
+                  <span>Held: ${Number(a.funds_in_hand || 0).toFixed(0)}৳</span>
+                </div>
+                <div style="color:var(--text-muted);">Today: ${a.today_deals || 0} • Pending: ${a.pending_deals || 0} • Fee: ${Number(a.fee_earned || 0).toFixed(0)}৳ • Trust: ${a.trust_score || 50}</div>
+              </div>`).join("") || `<div style="font-size:12px;color:var(--text-muted);">No escrow admins registered yet.</div>`}
+          </div>`;
+      }
+
+      if (!adm && !own) {
+        const trust = data.trust || {};
+        const deals = data.my_deals || [];
+        html += `
+          <div class="kpi-grid" style="margin-bottom:14px;">
+            <div class="kpi-card"><div class="kpi-label">Trust Score</div><div class="kpi-value">${trust.trust_score ?? 50}/100</div><div class="kpi-sub">Tier: ${esc(trust.tier || "new")}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Rating</div><div class="kpi-value">★ ${trust.avg_rating ?? 0}</div><div class="kpi-sub">${trust.ratings_count || 0} reviews</div></div>
+          </div>
+          <div class="card">
+            <div style="font-weight:700;margin-bottom:8px;">My Deals (${deals.length})</div>
+            ${deals.map((d) => `<div style="padding:7px 0;border-bottom:1px solid var(--border);font-size:12px;"><strong>${esc(d.id)}</strong> • ${esc(d.item_description)} • ${Number(d.amount || 0).toFixed(0)}৳ <span style="color:var(--text-muted);">(${esc(d.status)})</span></div>`).join("") || `<div style="font-size:12px;color:var(--text-muted);">No escrow deals yet. Use /deal in group to start safely.</div>`}
+          </div>`;
+      }
+
+      root.innerHTML = html;
+      const btnRef = $("btn-escrow-refresh");
+      if (btnRef) btnRef.addEventListener("click", () => renderEscrowTab());
+      const btnSms = $("btn-escrow-sms-match");
+      if (btnSms) {
+        btnSms.addEventListener("click", async () => {
+          const raw = ($("escrow-sms-input")?.value || "").trim();
+          if (!raw) return toast("Paste SMS text first", "error");
+          try {
+            const res = await api("/escrow/payment-suggest", { method: "POST", body: { raw_text: raw } });
+            const box = $("escrow-sms-result");
+            if (box) {
+              const md = res.matched_deal;
+              box.innerHTML = md
+                ? `<div style="padding:8px;border-radius:8px;background:rgba(16,185,129,0.12);color:#34D399;">Match: <strong>${esc(md.id)}</strong> (${esc(res.match_status)}) • Extracted TrxID: ${esc(res.extracted?.trx_id || "-")} • Amount: ${res.extracted?.amount ?? "-"}৳. <em>Manual Approve required.</em></div>`
+                : `<div style="padding:8px;border-radius:8px;background:rgba(245,158,11,0.12);color:#FBBF24;">No pending deal matched (TrxID: ${esc(res.extracted?.trx_id || "-")}, Amount: ${res.extracted?.amount ?? "-"}৳).</div>`;
+            }
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+      }
+    } catch (err) {
+      root.innerHTML = `<div class="card"><div style="font-weight:700;margin-bottom:6px;">Escrow Dashboard Unavailable</div><div style="font-size:12px;color:var(--text-muted);">${esc(err.message)}</div></div>`;
+    }
   }
 
   // Static Shell Bindings & Boot
