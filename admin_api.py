@@ -680,3 +680,36 @@ async def admin_broadcast(
         details={"job_id": job_id, "audience": payload.audience, "total": len(targets)},
     )
     return job_info
+
+
+@router.post("/data-transfer")
+async def admin_trigger_data_transfer(
+    dry_run: bool = Query(True, description="Default true (counts only). Live write requires dry_run=false AND TRANSFER_CONFIRM=yes in env."),
+    admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    """OWNER-ONLY: Trigger one-time Supabase data transfer (dry-run by default; never logs or returns secrets)."""
+    if not admin.get("is_super_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Owner-only action: only a Super Admin / Owner can trigger data transfer.",
+        )
+    from tools.transfer_supabase import run_transfer_from_env
+
+    report = await run_transfer_from_env(force_dry_run=dry_run)
+    db, _, _, _, _ = _rt()
+    try:
+        await db.create_admin_audit_log(
+            admin_user_id=admin["admin_user_id"],
+            action="data_transfer_trigger",
+            details={
+                "dry_run_requested": dry_run,
+                "mode": report.mode,
+                "ok": report.ok,
+                "already_completed": report.already_completed,
+                "mismatches": len(report.mismatches),
+            },
+        )
+    except Exception:
+        pass
+    return report.to_summary_dict()
+

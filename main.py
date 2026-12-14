@@ -123,6 +123,7 @@ userbot_manager: UserbotManager | None = None
 redis_cache: Any = None
 nexapilot_bot: Any = None
 migration_report: Any = None
+data_transfer_report: Any = None
 
 
 def _enum_name(val: Any) -> str | None:
@@ -273,11 +274,20 @@ async def lifespan(_app: FastAPI):
     from agent_scheduler import UniversalAgentScheduler
     from db_migrator import run_startup_migrations
 
-    global migration_report
+    global migration_report, data_transfer_report
     migration_report = await run_startup_migrations(
         base_dir=Path(__file__).resolve().parent,
         db_store=db_store,
     )
+
+    if os.environ.get("RUN_DATA_TRANSFER", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            from tools.transfer_supabase import format_report_text, run_transfer_from_env
+
+            data_transfer_report = await run_transfer_from_env()
+            logger.info("\n%s", format_report_text(data_transfer_report))
+        except Exception as exc:
+            logger.error("[DATA_TRANSFER] Startup transfer hook failed safely: %s", exc)
 
     escrow_service: Any = None
     moderation_service: Any = None
@@ -533,6 +543,7 @@ async def health_check() -> dict[str, Any]:
         "running_campaigns": running_campaigns,
         "pending_auths": len(pending_auths),
         "migrations": migration_report.to_health_dict() if migration_report is not None else None,
+        "data_transfer": data_transfer_report.to_summary_dict() if data_transfer_report is not None else None,
     }
 
 
