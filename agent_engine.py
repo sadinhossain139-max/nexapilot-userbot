@@ -1029,6 +1029,132 @@ OWNER_TOOLS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    # --- Escrow & Group Management Phase 1 Tools (Owner/Admin Gated) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "escrow_register_admin",
+            "description": "OWNER-ONLY: Register/update an escrow admin with bKash/Nagad numbers (no PIN/password), limits & fee share.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "telegram_user_id": {"type": "integer"},
+                    "username": {"type": "string"},
+                    "display_name": {"type": "string"},
+                    "bkash_number": {"type": "string"},
+                    "nagad_number": {"type": "string"},
+                    "max_active_deals": {"type": "integer"},
+                    "max_deal_amount": {"type": "number"},
+                    "fee_share_percent": {"type": "number"},
+                    "status": {"type": "string", "enum": ["online", "offline", "busy"]},
+                },
+                "required": ["telegram_user_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "escrow_review_wallet_change",
+            "description": "OWNER-ONLY: Approve or reject an escrow admin's pending wallet number change.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "admin_id": {"type": "integer"},
+                    "approve": {"type": "boolean"},
+                },
+                "required": ["admin_id", "approve"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "escrow_create_deal",
+            "description": "Create a new escrow deal (NP-xxxx) with scammer check & online admin selection (manual or round-robin).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "group_chat_id": {"type": "integer"},
+                    "buyer_id": {"type": "integer"},
+                    "seller_id": {"type": "integer"},
+                    "item_description": {"type": "string"},
+                    "amount": {"type": "number"},
+                    "fee_amount": {"type": "number"},
+                    "preferred_admin_id": {"type": "integer"},
+                },
+                "required": ["buyer_id", "seller_id", "item_description", "amount"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "escrow_ledger_summary",
+            "description": "Get Escrow accounting summary: admin dashboard, daily report, or OWNER-ONLY full summary across all admins.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["admin", "owner_all", "daily"]},
+                    "date": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "group_warn_user",
+            "description": "Issue an escalating group warning (1: warn, 2: 1h mute, 3: 24h mute, 4+: 7d mute + Owner ban proposal).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "group_chat_id": {"type": "integer"},
+                    "target_user_id": {"type": "integer"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["group_chat_id", "target_user_id", "reason"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "group_ban_or_unban",
+            "description": "Ban a user with reason & evidence, OR unban (OWNER-ONLY).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["ban", "unban"]},
+                    "group_chat_id": {"type": "integer"},
+                    "target_user_id": {"type": "integer"},
+                    "reason": {"type": "string"},
+                    "evidence": {"type": "string"},
+                },
+                "required": ["action", "group_chat_id", "target_user_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scammer_registry_tool",
+            "description": "Check or add a scammer (ID, username history, wallets, pattern, evidence), or remove (OWNER-ONLY).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["check", "add", "remove"]},
+                    "telegram_user_id": {"type": "integer"},
+                    "username": {"type": "string"},
+                    "wallet_number": {"type": "string"},
+                    "scam_pattern": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "scammer_id": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 def _compact_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
@@ -1094,6 +1220,11 @@ _TOOL_INTENT_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
             "ফরোয়ার্ড", "ফরওয়ার্ড", "এখন না", "পরে", "বন্ধ", "চালু",
         ),
         ("create_scheduled_job", "list_scheduled_jobs", "manage_scheduled_job", "copy_or_forward_message"),
+    ),
+    # Escrow & Group Management (Phase 1)
+    (
+        ("escrow", "deal", "trx", "wallet", "ledger", "report", "scammer", "scam", "warn", "mute", "ban", "unban", "dispute", "refund", "release", "ডিল", "এসক্রো", "স্ক্যামার", "ওয়ার্নিং", "মিউট", "ব্যান", "হিসাব", "রিপোর্ট"),
+        ("escrow_register_admin", "escrow_review_wallet_change", "escrow_create_deal", "escrow_ledger_summary", "group_warn_user", "group_ban_or_unban", "scammer_registry_tool"),
     ),
     # Bot testing & buttons
     (
@@ -1507,6 +1638,8 @@ class NexaAgentEngine:
         manager: Any,
         proxy_pool: AIProxyPool,
         bot: Any = None,
+        escrow_service: Any = None,
+        moderation_service: Any = None,
     ) -> None:
         self.db = db
         self.cache = cache
@@ -1514,6 +1647,8 @@ class NexaAgentEngine:
         self.proxy_pool = proxy_pool
         self.bot = bot
         self.agent_scheduler: Any = None
+        self.escrow_service = escrow_service
+        self.moderation_service = moderation_service
         # Connected account identity cache: telegram_user_id -> (expires_mono, identity_dict)
         self._identity_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 
@@ -3025,6 +3160,119 @@ class NexaAgentEngine:
             if not (is_helper_demo and tool_name in DEMO_HELPER_TOOLS) and not cfg.get("perm_billing_actions"):
                 return self._deny("perm_billing_actions")
             return await self._execute_billing_tool(owner_user_id, tool_name, args)
+
+        # ----- Group 4: Escrow & Group Management Phase 1 Tools -----
+        if tool_name in (
+            "escrow_register_admin",
+            "escrow_review_wallet_change",
+            "escrow_create_deal",
+            "escrow_ledger_summary",
+            "group_warn_user",
+            "group_ban_or_unban",
+            "scammer_registry_tool",
+        ):
+            if self.escrow_service is None or self.moderation_service is None:
+                return {"ok": False, "error": "ESCROW_UNAVAILABLE", "message": "Escrow & Group Management service is not configured."}
+            from escrow_service import EscrowPermissionError, EscrowValidationError
+
+            try:
+                if tool_name == "escrow_register_admin":
+                    row = await self.escrow_service.register_admin(
+                        owner_id=owner_user_id,
+                        telegram_user_id=int(args["telegram_user_id"]),
+                        username=args.get("username"),
+                        display_name=args.get("display_name"),
+                        bkash_number=args.get("bkash_number"),
+                        nagad_number=args.get("nagad_number"),
+                        max_active_deals=int(args.get("max_active_deals") or 5),
+                        max_deal_amount=float(args.get("max_deal_amount") or 100000.0),
+                        fee_share_percent=float(args.get("fee_share_percent") if args.get("fee_share_percent") is not None else 50.0),
+                        status=str(args.get("status") or "offline"),
+                    )
+                    return {"ok": True, "admin": row, "message": f"Registered escrow admin {row['telegram_user_id']}."}
+
+                if tool_name == "escrow_review_wallet_change":
+                    row = await self.escrow_service.review_wallet_change(
+                        owner_id=owner_user_id,
+                        admin_id=int(args["admin_id"]),
+                        approve=bool(args["approve"]),
+                    )
+                    return {"ok": True, "admin": row, "message": f"Wallet change {'approved' if args['approve'] else 'rejected'}."}
+
+                if tool_name == "escrow_create_deal":
+                    return await self.escrow_service.create_deal(
+                        group_chat_id=int(args["group_chat_id"]) if args.get("group_chat_id") is not None else None,
+                        buyer_id=int(args["buyer_id"]),
+                        seller_id=int(args["seller_id"]),
+                        item_description=str(args["item_description"]),
+                        amount=float(args["amount"]),
+                        fee_amount=float(args["fee_amount"]) if args.get("fee_amount") is not None else None,
+                        preferred_admin_id=int(args["preferred_admin_id"]) if args.get("preferred_admin_id") is not None else None,
+                    )
+
+                if tool_name == "escrow_ledger_summary":
+                    scope = str(args.get("scope") or "admin").strip().lower()
+                    if scope == "owner_all":
+                        data = await self.escrow_service.get_owner_summary(owner_id=owner_user_id)
+                        return {"ok": True, "summary": data, "message": "Fetched Owner full escrow summary."}
+                    if scope == "daily":
+                        data = await self.escrow_service.get_daily_report(actor_id=owner_user_id, date_str=args.get("date"))
+                        return {"ok": True, "report": data, "message": f"Fetched daily escrow report ({data['date']})."}
+                    data = await self.escrow_service.get_admin_dashboard(actor_id=owner_user_id, admin_id=owner_user_id)
+                    return {"ok": True, "dashboard": data, "message": "Fetched admin escrow dashboard."}
+
+                if tool_name == "group_warn_user":
+                    return await self.moderation_service.issue_warning(
+                        group_chat_id=int(args["group_chat_id"]),
+                        target_user_id=int(args["target_user_id"]),
+                        reason=str(args["reason"]),
+                        issued_by=owner_user_id,
+                    )
+
+                if tool_name == "group_ban_or_unban":
+                    act = str(args.get("action") or "ban").strip().lower()
+                    if act == "unban":
+                        return await self.moderation_service.unban_user(
+                            group_chat_id=int(args["group_chat_id"]),
+                            target_user_id=int(args["target_user_id"]),
+                            owner_id=owner_user_id,
+                        )
+                    row = await self.moderation_service.ban_user(
+                        group_chat_id=int(args["group_chat_id"]),
+                        target_user_id=int(args["target_user_id"]),
+                        reason=str(args.get("reason") or "Rule violation"),
+                        evidence=str(args.get("evidence") or ""),
+                        banned_by=owner_user_id,
+                    )
+                    return {"ok": True, "ban": row, "message": f"Banned user {args['target_user_id']}."}
+
+                if tool_name == "scammer_registry_tool":
+                    act = str(args.get("action") or "check").strip().lower()
+                    if act == "add":
+                        row = await self.moderation_service.add_scammer(
+                            actor_id=owner_user_id,
+                            telegram_user_id=int(args["telegram_user_id"]) if args.get("telegram_user_id") is not None else None,
+                            usernames=[args["username"]] if args.get("username") else [],
+                            wallet_numbers=[args["wallet_number"]] if args.get("wallet_number") else [],
+                            scam_pattern=str(args.get("scam_pattern") or ""),
+                            evidence=str(args.get("evidence") or ""),
+                        )
+                        return {"ok": True, "scammer": row, "message": "Added entry to Scammer Registry."}
+                    if act == "remove":
+                        return await self.moderation_service.remove_scammer(
+                            scammer_id=int(args["scammer_id"]),
+                            owner_id=owner_user_id,
+                        )
+                    hits = await self.moderation_service.check_scammer(
+                        telegram_user_id=int(args["telegram_user_id"]) if args.get("telegram_user_id") is not None else None,
+                        username=args.get("username"),
+                        wallet_number=args.get("wallet_number"),
+                    )
+                    return {"ok": True, "matched": bool(hits), "matches": hits, "message": f"Found {len(hits)} scammer match(es)."}
+            except EscrowPermissionError as exc:
+                return {"ok": False, "error": "PERMISSION_DENIED", "message": str(exc)}
+            except EscrowValidationError as exc:
+                return {"ok": False, "error": "VALIDATION_ERROR", "message": str(exc)}
 
         return {"ok": False, "error": "UNKNOWN_TOOL", "message": f"Unknown tool: {tool_name}"}
 

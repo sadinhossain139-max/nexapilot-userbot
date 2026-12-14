@@ -56,6 +56,10 @@ from admin_api import (
     configure_admin_runtime,
     router as admin_router,
 )
+from escrow_api import (
+    configure_escrow_runtime,
+    router as escrow_router,
+)
 
 LOG_LEVEL_NAME = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_LEVEL = getattr(logging, LOG_LEVEL_NAME, logging.INFO)
@@ -266,6 +270,16 @@ async def lifespan(_app: FastAPI):
     from ai_proxy_pool import AIProxyPool
     from agent_engine import NexaAgentEngine
     from agent_scheduler import UniversalAgentScheduler
+    from escrow_store import SupabaseEscrowStore
+    from group_moderation import GroupModerationService
+    from escrow_service import EscrowService
+
+    escrow_store = SupabaseEscrowStore(db_store)
+    moderation_service = GroupModerationService(escrow_store)
+    escrow_service = EscrowService(
+        escrow_store,
+        scammer_checker=moderation_service.check_scammer,
+    )
 
     ai_proxy_pool = AIProxyPool(cache=redis_cache)
     agent_engine = NexaAgentEngine(
@@ -274,6 +288,8 @@ async def lifespan(_app: FastAPI):
         manager=userbot_manager,
         proxy_pool=ai_proxy_pool,
         bot=None,
+        escrow_service=escrow_service,
+        moderation_service=moderation_service,
     )
     agent_scheduler = UniversalAgentScheduler(
         db=db_store,
@@ -302,6 +318,8 @@ async def lifespan(_app: FastAPI):
                 manager=userbot_manager,
                 cache=redis_cache,
                 agent_engine=agent_engine,
+                escrow_service=escrow_service,
+                moderation_service=moderation_service,
             )
             await nexapilot_bot.start()
             userbot_manager.set_bot(nexapilot_bot)
@@ -327,6 +345,35 @@ async def lifespan(_app: FastAPI):
         manager=userbot_manager,
         bot=nexapilot_bot,
         proxy_pool=ai_proxy_pool,
+    )
+    configure_escrow_runtime(
+        escrow_service=escrow_service,
+        moderation_service=moderation_service,
+    )
+
+    async def _escrow_and_moderation_tick() -> None:
+        try:
+            reassigned = await escrow_service.check_expired_admin_offers()
+            if reassigned and nexapilot_bot is not None and nexapilot_bot.is_running:
+                for item in reassigned:
+                    await nexapilot_bot.notify_escrow_offer_update(item)
+        except Exception as exc:
+            logger.debug("Escrow offer timeout check error: %s", exc)
+        try:
+            unmute_cb = (
+                nexapilot_bot.telegram_unmute_user
+                if nexapilot_bot is not None and nexapilot_bot.is_running
+                else None
+            )
+            await moderation_service.process_expired_mutes(unmute_callback=unmute_cb)
+        except Exception as exc:
+            logger.debug("Auto-unmute check error: %s", exc)
+
+    scheduler.add_job(
+        _escrow_and_moderation_tick,
+        trigger=IntervalTrigger(seconds=60, timezone=tz),
+        id="escrow_and_moderation_tick",
+        replace_existing=True,
     )
 
     async def _restore_userbots_background() -> None:
@@ -413,6 +460,7 @@ app = FastAPI(
 # Mount NexaPilot Mini App API, Zero-Trust Admin API & static SPA (/app)
 app.include_router(webapp_router)
 app.include_router(admin_router)
+app.include_router(escrow_router)
 
 
 @app.middleware("http")

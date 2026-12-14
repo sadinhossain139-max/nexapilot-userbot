@@ -121,6 +121,8 @@ class NexaPilotBot:
         manager: UserbotManager,
         cache: RedisCache | None = None,
         agent_engine: Any = None,
+        escrow_service: Any = None,
+        moderation_service: Any = None,
     ) -> None:
         self.bot_token = bot_token
         self.api_id = api_id
@@ -129,6 +131,8 @@ class NexaPilotBot:
         self.manager = manager
         self.cache = cache if cache is not None else RedisCache("")
         self.agent_engine = agent_engine
+        self.escrow_service = escrow_service
+        self.moderation_service = moderation_service
 
         self.client = BotClient(
             name="nexapilot_bot",
@@ -150,6 +154,9 @@ class NexaPilotBot:
         async def _on_text(c: BotClient, m: BotMessage) -> None:
             await self._handle_private_text(c, m)
 
+        async def _on_group_msg(_c: BotClient, m: BotMessage) -> None:
+            await self._handle_group_moderation_message(m)
+
         async def _on_callback(c: BotClient, cq: CallbackQuery) -> None:
             await self._handle_callback(c, cq)
 
@@ -168,6 +175,10 @@ class NexaPilotBot:
                 & ~bot_filters.command(["start", "menu", "help"]),
             ),
             group=1,
+        )
+        self.client.add_handler(
+            BotMessageHandler(_on_group_msg, bot_filters.group),
+            group=2,
         )
         self.client.add_handler(CallbackQueryHandler(_on_callback), group=0)
 
@@ -888,6 +899,11 @@ class NexaPilotBot:
                 return
             if data.startswith("np:pay:plan:"):
                 await self._view_payment_methods(cq, owner_id, data.split(":")[-1])
+                return
+
+            # ---- Phase 1 Escrow & Moderation Inline Callbacks ----
+            if data.startswith("np:esc:"):
+                await self._handle_escrow_callback(cq, owner_id, data)
                 return
 
             # ---- Autonomous AI Agent Menu & Controls ----
@@ -3681,4 +3697,277 @@ class NexaPilotBot:
             ]
         )
         await self.edit_ui(cq, r, kb)
+
+    # =========================================================================
+    # Phase 1: Escrow Interactive Callbacks, Notifications & Group Guard
+    # =========================================================================
+
+    async def telegram_unmute_user(self, group_chat_id: int, user_id: int) -> None:
+        """Restore send-message permissions when a timed mute expires."""
+        try:
+            from ftmgram.types import ChatPermissions
+
+            await self.client.restrict_chat_member(
+                chat_id=int(group_chat_id),
+                user_id=int(user_id),
+                permissions=ChatPermissions(can_send_messages=True),
+            )
+        except Exception as exc:
+            logger.debug("Auto-unmute restrict_chat_member skipped (%s/%s): %s", group_chat_id, user_id, exc)
+
+    async def notify_escrow_offer_update(self, result: dict[str, Any]) -> None:
+        """Notify reassigned admin or buyer when an admin offer times out or is declined."""
+        deal = result.get("deal") or {}
+        did = deal.get("id", "")
+        if result.get("action") == "reassigned" and result.get("reassigned_admin"):
+            new_adm = result["reassigned_admin"]
+            r = RichText()
+            r.line(f"New Escrow Deal Offer — {did}", icon="payment")
+            r.line(f"Item: {deal.get('item_description', '')}")
+            r.line(f"Amount: ৳{deal.get('amount')} | Fee: ৳{deal.get('fee_amount')}")
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        make_button("Accept Deal", f"np:esc:offer:accept:{did}", "approve", style="success"),
+                        make_button("Decline", f"np:esc:offer:decline:{did}", "reject", style="danger"),
+                    ]
+                ]
+            )
+            try:
+                await self.send_ui(int(new_adm["telegram_user_id"]), r, kb)
+            except Exception:
+                pass
+        elif result.get("action") == "expired" and deal.get("buyer_id"):
+            r = RichText()
+            r.line(f"Deal {did} Expired", icon="warn")
+            r.line("No online escrow admin was available to accept in time. Please try again.")
+            try:
+                await self.send_ui(int(deal["buyer_id"]), r)
+            except Exception:
+                pass
+
+    async def _handle_escrow_callback(self, cq: CallbackQuery, actor_id: int, data: str) -> None:
+        if self.escrow_service is None:
+            return
+        from escrow_service import EscrowPermissionError, EscrowValidationError
+
+        parts = data.split(":")
+        # Patterns:
+        # np:esc:offer:accept:{deal_id} | np:esc:offer:decline:{deal_id}
+        # np:esc:pay:approve:{deal_id}  | np:esc:pay:reject:{deal_id}
+        # np:esc:deliver:{deal_id}
+        # np:esc:confirm:{deal_id}      | np:esc:dispute:{deal_id}
+        # np:esc:wallet:approve:{admin_id} | np:esc:wallet:reject:{admin_id}
+        try:
+            if len(parts) >= 5 and parts[2] == "offer":
+                accept = parts[3] == "accept"
+                deal_id = parts[4]
+                res = await self.escrow_service.respond_to_deal_offer(
+                    deal_id=deal_id, admin_id=actor_id, accept=accept
+                )
+                r = RichText()
+                if accept:
+                    pi = res["payment_instructions"]
+                    r.line(f"Deal {deal_id} Accepted", icon="ok")
+                    r.line("Buyer has been sent ONLY your wallet number and Deal ID reference.")
+                    await self.edit_ui(cq, r)
+                    r_buyer = RichText()
+                    r_buyer.line(f"Payment Instructions — Deal {deal_id}", icon="payment")
+                    r_buyer.line(f"Amount: ৳{pi['amount']}")
+                    if pi.get("bkash_number"):
+                        r_buyer.line(f"bKash: {pi['bkash_number']}")
+                    if pi.get("nagad_number"):
+                        r_buyer.line(f"Nagad: {pi['nagad_number']}")
+                    r_buyer.line(f"Reference (MUST WRITE): {deal_id}")
+                    r_buyer.line("Note: Screenshot is NOT accepted. Submit exact TrxID only.")
+                    try:
+                        await self.send_ui(int(res["deal"]["buyer_id"]), r_buyer)
+                    except Exception:
+                        pass
+                else:
+                    r.line(f"Deal {deal_id} Declined", icon="warn")
+                    r.line("Automatically reassigned to the next available online admin.")
+                    await self.edit_ui(cq, r)
+                    await self.notify_escrow_offer_update(res)
+                return
+
+            if len(parts) >= 5 and parts[2] == "pay":
+                approve = parts[3] == "approve"
+                deal_id = parts[4]
+                res = await self.escrow_service.admin_review_payment(
+                    deal_id=deal_id, admin_id=actor_id, approve=approve
+                )
+                r = RichText()
+                if approve:
+                    r.line(f"Payment Approved — {deal_id}", icon="ok")
+                    r.line("Seller has been notified to deliver the item, and buyer received Confirm/Dispute buttons.")
+                    await self.edit_ui(cq, r)
+                    # Notify Seller ("পণ্য দিন")
+                    r_sel = RichText()
+                    r_sel.line(f"Admin Payment Approved — {deal_id}", icon="ok")
+                    r_sel.line("টাকা admin-এর হাতে জমা হয়েছে। এখন ক্রেতাকে পণ্য দিন এবং নিচের বোতামে চাপুন।")
+                    sel_kb = InlineKeyboardMarkup(
+                        [[make_button("পণ্য দিয়েছি (Mark Delivered)", f"np:esc:deliver:{deal_id}", "approve", style="success")]]
+                    )
+                    # Notify Buyer (Confirm / Dispute)
+                    r_buy = RichText()
+                    r_buy.line(f"Payment Verified — {deal_id}", icon="ok")
+                    r_buy.line("পণ্য বুঝে পাওয়ার পর Confirm চাপুন, অথবা সমস্যা হলে Dispute করুন।")
+                    buy_kb = InlineKeyboardMarkup(
+                        [
+                            [
+                                make_button("Confirm — পণ্য পেয়েছি", f"np:esc:confirm:{deal_id}", "approve", style="success"),
+                                make_button("Dispute", f"np:esc:dispute:{deal_id}", "reject", style="danger"),
+                            ]
+                        ]
+                    )
+                    try:
+                        await self.send_ui(res["notify_seller_id"], r_sel, sel_kb)
+                        await self.send_ui(res["notify_buyer_id"], r_buy, buy_kb)
+                    except Exception:
+                        pass
+                else:
+                    r.line(f"Payment Rejected — {deal_id}", icon="warn")
+                    r.line("Buyer has been notified to submit a valid TrxID.")
+                    await self.edit_ui(cq, r)
+                    try:
+                        await self.send_ui(
+                            res["notify_buyer_id"],
+                            RichText().line(f"Deal {deal_id}: Admin rejected your TrxID. Please check and submit a valid TrxID.", icon="warn"),
+                        )
+                    except Exception:
+                        pass
+                return
+
+            if len(parts) >= 4 and parts[2] == "deliver":
+                deal_id = parts[3]
+                res = await self.escrow_service.seller_mark_delivered(deal_id=deal_id, seller_id=actor_id)
+                await self.edit_ui(cq, RichText().line(f"Deal {deal_id} marked as Delivered.", icon="ok"))
+                try:
+                    await self.send_ui(
+                        res["notify_buyer_id"],
+                        RichText().line(f"Deal {deal_id}: Seller marked item delivered. Please Confirm or Dispute.", icon="ok"),
+                        InlineKeyboardMarkup(
+                            [
+                                [
+                                    make_button("Confirm — পণ্য পেয়েছি", f"np:esc:confirm:{deal_id}", "approve", style="success"),
+                                    make_button("Dispute", f"np:esc:dispute:{deal_id}", "reject", style="danger"),
+                                ]
+                            ]
+                        ),
+                    )
+                except Exception:
+                    pass
+                return
+
+            if len(parts) >= 4 and parts[2] == "confirm":
+                deal_id = parts[3]
+                res = await self.escrow_service.buyer_confirm_delivery(deal_id=deal_id, buyer_id=actor_id)
+                await self.edit_ui(cq, RichText().line(f"Deal {deal_id} Confirmed! Admin notified to release funds.", icon="ok"))
+                try:
+                    await self.send_ui(
+                        res["notify_admin_id"],
+                        RichText()
+                        .line(f"Release Funds — Deal {deal_id}", icon="payment")
+                        .line(f"Buyer confirmed delivery! Please send ৳{res['seller_payout']} to the seller and submit the release TrxID to complete."),
+                    )
+                except Exception:
+                    pass
+                return
+
+            if len(parts) >= 4 and parts[2] == "dispute":
+                deal_id = parts[3]
+                res = await self.escrow_service.open_dispute(
+                    deal_id=deal_id, actor_id=actor_id, reason="Dispute button clicked by participant"
+                )
+                await self.edit_ui(cq, RichText().line(f"Dispute opened for Deal {deal_id}. Admin & Owner notified.", icon="warn"))
+                aid = res["deal"].get("assigned_admin_id")
+                if aid:
+                    try:
+                        await self.send_ui(
+                            int(aid),
+                            RichText().line(f"DISPUTE OPENED — Deal {deal_id} by user {actor_id}.", icon="warn"),
+                        )
+                    except Exception:
+                        pass
+                return
+
+            if len(parts) >= 5 and parts[2] == "wallet":
+                approve = parts[3] == "approve"
+                target_admin_id = int(parts[4])
+                await self.escrow_service.review_wallet_change(
+                    owner_id=actor_id, admin_id=target_admin_id, approve=approve
+                )
+                await self.edit_ui(
+                    cq,
+                    RichText().line(
+                        f"Wallet change for admin {target_admin_id} {'APPROVED' if approve else 'REJECTED'}.",
+                        icon="ok" if approve else "warn",
+                    ),
+                )
+                return
+        except (EscrowPermissionError, EscrowValidationError) as exc:
+            await self.edit_ui(cq, RichText().line(str(exc), icon="err"))
+
+    async def _handle_group_moderation_message(self, message: BotMessage) -> None:
+        """Auto-detect flood/spam (delete + warn) and fake-admin impersonation in managed groups."""
+        if self.moderation_service is None or self.escrow_service is None:
+            return
+        sender = getattr(message, "from_user", None)
+        chat = getattr(message, "chat", None)
+        if not sender or not chat or getattr(sender, "is_bot", False):
+            return
+        uid = int(sender.id)
+        if self.moderation_service.is_owner(uid):
+            return
+        try:
+            # 1. Fake Admin Impersonation Check
+            admins = await self.escrow_service.store.list_escrow_admins(only_active=True)
+            display_name = " ".join(filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])).strip()
+            imp = self.moderation_service.check_fake_admin_impersonation(
+                user_id=uid,
+                display_name=display_name,
+                username=getattr(sender, "username", None),
+                registered_admins=admins,
+            )
+            if imp.get("is_impersonator"):
+                alert = RichText()
+                alert.line("FAKE ADMIN ALERT!", icon="warn")
+                alert.line(f"User {display_name} (@{getattr(sender, 'username', None) or 'none'} | ID: {uid})")
+                alert.line(str(imp.get("reason") or "Impersonating a registered escrow admin."))
+                try:
+                    await self.send_ui(int(chat.id), alert)
+                except Exception:
+                    pass
+
+            # 2. Flood / Spam Auto-Delete + Warning
+            txt = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+            spam = self.moderation_service.check_flood_spam(
+                group_chat_id=int(chat.id),
+                user_id=uid,
+                message_text=txt,
+            )
+            if spam.get("is_spam"):
+                try:
+                    await self.client.delete_messages(int(chat.id), int(message.id))
+                except Exception:
+                    pass
+                w_res = await self.moderation_service.issue_warning(
+                    group_chat_id=int(chat.id),
+                    target_user_id=uid,
+                    target_username=getattr(sender, "username", None),
+                    reason=str(spam.get("reason") or "Flood/Spam"),
+                    issued_by=0,
+                    is_system=True,
+                )
+                r_warn = RichText()
+                r_warn.line(f"Auto-Warning #{w_res['warning_number']} ({w_res['punishment']})", icon="warn")
+                r_warn.line(f"User {uid}: {spam.get('reason')}")
+                try:
+                    await self.send_ui(int(chat.id), r_warn)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("Group moderation check skipped: %s", exc)
+
 
