@@ -122,6 +122,7 @@ db_store: SupabaseStore | None = None
 userbot_manager: UserbotManager | None = None
 redis_cache: Any = None
 nexapilot_bot: Any = None
+migration_report: Any = None
 
 
 def _enum_name(val: Any) -> str | None:
@@ -270,16 +271,32 @@ async def lifespan(_app: FastAPI):
     from ai_proxy_pool import AIProxyPool
     from agent_engine import NexaAgentEngine
     from agent_scheduler import UniversalAgentScheduler
-    from escrow_store import SupabaseEscrowStore
-    from group_moderation import GroupModerationService
-    from escrow_service import EscrowService
+    from db_migrator import run_startup_migrations
 
-    escrow_store = SupabaseEscrowStore(db_store)
-    moderation_service = GroupModerationService(escrow_store)
-    escrow_service = EscrowService(
-        escrow_store,
-        scammer_checker=moderation_service.check_scammer,
+    global migration_report
+    migration_report = await run_startup_migrations(
+        base_dir=Path(__file__).resolve().parent,
+        db_store=db_store,
     )
+
+    escrow_service: Any = None
+    moderation_service: Any = None
+    if migration_report.escrow_ready:
+        from escrow_store import SupabaseEscrowStore
+        from group_moderation import GroupModerationService
+        from escrow_service import EscrowService
+
+        escrow_store = SupabaseEscrowStore(db_store)
+        moderation_service = GroupModerationService(escrow_store)
+        escrow_service = EscrowService(
+            escrow_store,
+            scammer_checker=moderation_service.check_scammer,
+        )
+    else:
+        logger.warning(
+            "[MIGRATIONS] Escrow & Group Management safely DISABLED because required tables are missing: %s",
+            migration_report.missing_escrow_tables,
+        )
 
     ai_proxy_pool = AIProxyPool(cache=redis_cache)
     agent_engine = NexaAgentEngine(
@@ -351,30 +368,31 @@ async def lifespan(_app: FastAPI):
         moderation_service=moderation_service,
     )
 
-    async def _escrow_and_moderation_tick() -> None:
-        try:
-            reassigned = await escrow_service.check_expired_admin_offers()
-            if reassigned and nexapilot_bot is not None and nexapilot_bot.is_running:
-                for item in reassigned:
-                    await nexapilot_bot.notify_escrow_offer_update(item)
-        except Exception as exc:
-            logger.debug("Escrow offer timeout check error: %s", exc)
-        try:
-            unmute_cb = (
-                nexapilot_bot.telegram_unmute_user
-                if nexapilot_bot is not None and nexapilot_bot.is_running
-                else None
-            )
-            await moderation_service.process_expired_mutes(unmute_callback=unmute_cb)
-        except Exception as exc:
-            logger.debug("Auto-unmute check error: %s", exc)
+    if escrow_service is not None and moderation_service is not None:
+        async def _escrow_and_moderation_tick() -> None:
+            try:
+                reassigned = await escrow_service.check_expired_admin_offers()
+                if reassigned and nexapilot_bot is not None and nexapilot_bot.is_running:
+                    for item in reassigned:
+                        await nexapilot_bot.notify_escrow_offer_update(item)
+            except Exception as exc:
+                logger.debug("Escrow offer timeout check error: %s", exc)
+            try:
+                unmute_cb = (
+                    nexapilot_bot.telegram_unmute_user
+                    if nexapilot_bot is not None and nexapilot_bot.is_running
+                    else None
+                )
+                await moderation_service.process_expired_mutes(unmute_callback=unmute_cb)
+            except Exception as exc:
+                logger.debug("Auto-unmute check error: %s", exc)
 
-    scheduler.add_job(
-        _escrow_and_moderation_tick,
-        trigger=IntervalTrigger(seconds=60, timezone=tz),
-        id="escrow_and_moderation_tick",
-        replace_existing=True,
-    )
+        scheduler.add_job(
+            _escrow_and_moderation_tick,
+            trigger=IntervalTrigger(seconds=60, timezone=tz),
+            id="escrow_and_moderation_tick",
+            replace_existing=True,
+        )
 
     async def _restore_userbots_background() -> None:
         """Restore Kurigram sessions, schedules, campaigns & agent tasks without blocking Uvicorn port binding."""
@@ -514,6 +532,7 @@ async def health_check() -> dict[str, Any]:
         "active_by_source": by_source,
         "running_campaigns": running_campaigns,
         "pending_auths": len(pending_auths),
+        "migrations": migration_report.to_health_dict() if migration_report is not None else None,
     }
 
 
