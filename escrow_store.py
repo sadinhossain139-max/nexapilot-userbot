@@ -595,6 +595,48 @@ class SupabaseEscrowStore:
         )
         return res.data[0] if res.data else None
 
+    # -- Per-Group Smart Agent Profiles & Rule Versions --
+
+    async def get_group_agent_profile(self, group_chat_id: int) -> dict[str, Any] | None:
+        gid = int(group_chat_id)
+        res = await self._run(
+            lambda: self._client.table("group_agent_profiles")
+            .select("*")
+            .eq("group_chat_id", gid)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    async def upsert_group_agent_profile(self, group_chat_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+        now = _now_iso()
+        payload = {"group_chat_id": int(group_chat_id), **updates, "updated_at": now}
+        res = await self._run(
+            lambda p=payload: self._client.table("group_agent_profiles")
+            .upsert(p, on_conflict="group_chat_id")
+            .execute()
+        )
+        return res.data[0] if res.data else payload
+
+    async def create_group_rule_version(self, row: dict[str, Any]) -> dict[str, Any]:
+        payload = {**row, "created_at": row.get("created_at") or _now_iso()}
+        res = await self._run(
+            lambda p=payload: self._client.table("group_agent_rule_versions").insert(p).execute()
+        )
+        return res.data[0] if res.data else payload
+
+    async def list_group_rule_versions(self, group_chat_id: int, *, limit: int = 20) -> list[dict[str, Any]]:
+        gid = int(group_chat_id)
+        res = await self._run(
+            lambda: self._client.table("group_agent_rule_versions")
+            .select("*")
+            .eq("group_chat_id", gid)
+            .order("version", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return list(res.data or [])
+
 
 
 class InMemoryEscrowStore:
@@ -1080,4 +1122,52 @@ class InMemoryEscrowStore:
         props[pid].update(copy.deepcopy(updates))
         props[pid]["updated_at"] = _now_iso()
         return copy.deepcopy(props[pid])
+
+    # -- Per-Group Smart Agent Profiles & Rule Versions --
+
+    async def get_group_agent_profile(self, group_chat_id: int) -> dict[str, Any] | None:
+        profiles = getattr(self, "group_agent_profiles", {})
+        rec = profiles.get(int(group_chat_id))
+        return copy.deepcopy(rec) if rec else None
+
+    async def upsert_group_agent_profile(self, group_chat_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+        if not hasattr(self, "group_agent_profiles"):
+            self.group_agent_profiles: dict[int, dict[str, Any]] = {}
+        gid = int(group_chat_id)
+        now = _now_iso()
+        base = self.group_agent_profiles.get(
+            gid,
+            {
+                "group_chat_id": gid,
+                "group_title": None,
+                "group_username": None,
+                "purpose": "buy_sell",
+                "language_pref": "auto",
+                "tone": "warm_smart",
+                "welcome_text": None,
+                "rules_text": None,
+                "structured_rules": {},
+                "knowledge_faq": [],
+                "rules_version": 1,
+                "updated_by": None,
+                "created_at": now,
+            },
+        )
+        merged = {**base, **copy.deepcopy(updates), "group_chat_id": gid, "updated_at": now}
+        self.group_agent_profiles[gid] = merged
+        return copy.deepcopy(merged)
+
+    async def create_group_rule_version(self, row: dict[str, Any]) -> dict[str, Any]:
+        if not hasattr(self, "group_rule_versions"):
+            self.group_rule_versions: list[dict[str, Any]] = []
+        rec = {"id": self._next_id(), "created_at": row.get("created_at") or _now_iso(), **copy.deepcopy(row)}
+        self.group_rule_versions.append(rec)
+        return copy.deepcopy(rec)
+
+    async def list_group_rule_versions(self, group_chat_id: int, *, limit: int = 20) -> list[dict[str, Any]]:
+        versions = getattr(self, "group_rule_versions", [])
+        gid = int(group_chat_id)
+        out = [copy.deepcopy(v) for v in versions if int(v["group_chat_id"]) == gid]
+        out.sort(key=lambda x: int(x.get("version") or 0), reverse=True)
+        return out[:limit]
 

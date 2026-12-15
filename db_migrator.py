@@ -27,6 +27,12 @@ ESCROW_REQUIRED_TABLES: tuple[str, ...] = (
     "escrow_audit_logs",
 )
 
+# Required Per-Group Smart Agent tables
+GROUP_AGENT_REQUIRED_TABLES: tuple[str, ...] = (
+    "group_agent_profiles",
+    "group_agent_rule_versions",
+)
+
 # Deterministic order for existing migrations (respects FK/ALTER TABLE dependencies)
 LEGACY_MIGRATION_ORDER: tuple[str, ...] = (
     "monetization.sql",
@@ -38,6 +44,7 @@ LEGACY_MIGRATION_ORDER: tuple[str, ...] = (
     "escrow_phase2.sql",
     "escrow_group_only.sql",
     "escrow_ai_first.sql",
+    "group_agent_brain.sql",
 )
 
 SCHEMA_MIGRATIONS_DDL = """
@@ -230,6 +237,7 @@ class MigrationReport:
     verified: list[str] = field(default_factory=list)
     failures: list[MigrationFailure] = field(default_factory=list)
     escrow_ready: bool = False
+    group_agent_ready: bool = False
     missing_escrow_tables: list[str] = field(default_factory=list)
     message: str = ""
 
@@ -241,6 +249,7 @@ class MigrationReport:
             "verified_count": len(self.verified),
             "failed_count": len(self.failures),
             "escrow_ready": self.escrow_ready,
+            "group_agent_ready": self.group_agent_ready,
             "missing_escrow_tables": list(self.missing_escrow_tables),
             "message": self.message,
         }
@@ -378,8 +387,10 @@ def _run_migrations_sync(
                     report.applied.append(label)
 
         missing = [t for t in ESCROW_REQUIRED_TABLES if not executor.table_exists(t)]
+        missing_agent = [t for t in GROUP_AGENT_REQUIRED_TABLES if not executor.table_exists(t)]
         report.missing_escrow_tables = missing
         report.escrow_ready = len(missing) == 0
+        report.group_agent_ready = len(missing_agent) == 0
         report.ok = len(report.failures) == 0
         if report.ok and report.escrow_ready:
             report.message = (

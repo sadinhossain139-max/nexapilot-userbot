@@ -136,12 +136,14 @@ class NexaPilotBot:
         self._escrow_cmd_router: Any = None
         self._escrow_ai_coordinator: Any = None
         self._context_detector: Any = None
+        self._group_agent: Any = None
         self._group_recent_msgs: dict[int, list[dict[str, Any]]] = {}
         self._group_member_cache: dict[tuple[int, str], dict[str, Any]] = {}
         if escrow_service is not None and moderation_service is not None:
             from context_detector import ContextAwareDetector
             from escrow_ai_coordinator import EscrowAICoordinator
             from escrow_commands import EscrowSlashCommandRouter
+            from group_agent_brain import PerGroupSmartAgent
 
             self._escrow_ai_coordinator = EscrowAICoordinator(
                 escrow_service=escrow_service,
@@ -155,6 +157,11 @@ class NexaPilotBot:
                 ai_coordinator=self._escrow_ai_coordinator,
             )
             self._context_detector = ContextAwareDetector(store=escrow_service.store)
+            self._group_agent = PerGroupSmartAgent(
+                escrow_service=escrow_service,
+                moderation_service=moderation_service,
+                proxy_pool=getattr(agent_engine, "proxy_pool", None),
+            )
 
         self.client = BotClient(
             name="nexapilot_bot",
@@ -208,6 +215,8 @@ class NexaPilotBot:
         self.is_running = True
         me = await self.client.get_me()
         self.bot_username = str(getattr(me, "username", "") or "")
+        if self._group_agent is not None and self.bot_username:
+            self._group_agent.bot_username = self.bot_username.lstrip("@")
         logger.info(
             "NexaPilot ftmgram Bot started as @%s (id=%s, button_emoji=%s, button_style=%s, redis=%s)",
             me.username,
@@ -4266,6 +4275,7 @@ class NexaPilotBot:
 
         try:
             from escrow_ai_coordinator import GroupMessageContext, is_anonymous_admin_actor
+            from group_agent_brain import GroupAgentMessage
 
             if is_anonymous_admin_actor(
                 user_id=uid, sender_chat_id=sender_chat_id, chat_id=gid, username=uname
@@ -4282,6 +4292,28 @@ class NexaPilotBot:
                     )
                     if ai_anon.get("handled") and ai_anon.get("reply_text"):
                         await self.send_ui(gid, RichText().line(str(ai_anon["reply_text"])))
+                        return
+                # Anonymous admin may still ask general questions, while any rule-change/deal/mod action stays blocked
+                if self._group_agent is not None and txt:
+                    reply_msg = getattr(message, "reply_to_message", None)
+                    reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
+                    ga_anon = await self._group_agent.handle_message(
+                        GroupAgentMessage(
+                            group_chat_id=gid,
+                            group_title=str(getattr(chat, "title", "") or ""),
+                            group_username=getattr(chat, "username", None),
+                            sender_id=uid,
+                            sender_username=uname,
+                            sender_display_name=display_name_full,
+                            sender_chat_id=sender_chat_id,
+                            is_telegram_group_admin=False,
+                            text=txt,
+                            reply_to_is_bot=bool(reply_user and getattr(reply_user, "is_bot", False)),
+                            recent_messages=list(self._group_recent_msgs.get(gid) or []),
+                        )
+                    )
+                    if ga_anon.get("handled") and ga_anon.get("reply_text"):
+                        await self.send_ui(gid, RichText().line(str(ga_anon["reply_text"])))
                 return
 
             assert uid is not None
@@ -4472,12 +4504,48 @@ class NexaPilotBot:
                         del recent[:-12]
                     return
 
+            # 8. Per-Group Smart Agent Brain (natural-language rule teaching, group FAQ/rules, exact fee, general Q&A)
+            if self._group_agent is not None and txt and settings.get("context_ai_enabled", True):
+                reply_msg = getattr(message, "reply_to_message", None)
+                reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
+                ga_msg = GroupAgentMessage(
+                    group_chat_id=gid,
+                    group_title=str(getattr(chat, "title", "") or ""),
+                    group_username=getattr(chat, "username", None),
+                    sender_id=uid,
+                    sender_username=uname,
+                    sender_display_name=display_name_full,
+                    sender_chat_id=sender_chat_id,
+                    is_telegram_group_admin=is_adm_or_owner,
+                    text=txt,
+                    reply_to_is_bot=bool(reply_user and getattr(reply_user, "is_bot", False)),
+                    recent_messages=list(recent),
+                )
+                trig = self._group_agent.check_trigger(ga_msg)
+                if trig.should_respond:
+                    # Lazily verify Telegram group admin status if not already a registered escrow admin/owner
+                    if not is_adm_or_owner and uid is not None:
+                        try:
+                            member_obj = await self.client.get_chat_member(gid, uid)
+                            st_str = str(getattr(member_obj, "status", "")).lower()
+                            if "owner" in st_str or "administrator" in st_str or "creator" in st_str:
+                                ga_msg.is_telegram_group_admin = True
+                        except Exception:
+                            pass
+                    ga_res = await self._group_agent.handle_message(ga_msg)
+                    if ga_res.get("handled") and ga_res.get("reply_text"):
+                        await self.send_ui(gid, RichText().line(str(ga_res["reply_text"])))
+                        recent.append({"user_id": uid, "username": uname, "display_name": display_name_full, "text": txt[:240]})
+                        if len(recent) > 12:
+                            del recent[:-12]
+                        return
+
             if txt:
                 recent.append({"user_id": uid, "username": uname, "display_name": display_name_full, "text": txt[:240]})
                 if len(recent) > 12:
                     del recent[:-12]
 
-            # 8. Rose Keyword Filter auto-reply (fallback after context & AI-first detectors)
+            # 9. Rose Keyword Filter auto-reply (fallback after context, AI-first escrow & group agent)
             if txt:
                 flt = await self.moderation_service.match_keyword_filter(group_chat_id=gid, text=txt)
                 if flt:
