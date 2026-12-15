@@ -812,47 +812,17 @@ class NexaPilotBot:
         }.get(ent["effective_plan"], "warn")
 
         r = RichText()
-        r.line("NexaPilot Control Panel", icon="brand")
+        r.line("🤖 NexaPilot — Buy-Sell Escrow & Group Panel")
         r.line("========================")
         if first_name:
-            r.line(f"স্বাগতম, {first_name}!", icon="spark")
+            r.line(f"স্বাগতম, {first_name}!")
         r.line(
-            "NexaPilot হলো টেলিগ্রাম কেনাবেচা গ্রুপের Buy-Sell Escrow মাধ্যম/এজেন্ট — "
-            "ডিল গ্রুপের ভিতরে হয়, অ্যাডমিন টাকা ধরে রাখেন, আর NexaPilot ডিলের ধাপ, ফি, হিসাব-নিকাশ, নিয়ম, মডারেশন ও প্রাইভেট অ্যাডমিন নোটিফিকেশন পরিচালনা করে।"
+            "NexaPilot হলো টেলিগ্রাম কেনাবেচা গ্রুপের স্মার্ট Buy-Sell Escrow মাধ্যম ও এজেন্ট — "
+            "ক্রেতা-বিক্রেতার ডিল গ্রুপের ভিতরে নিরাপদে হয়, ভেরিফাইড অ্যাডমিন টাকা ধরে রাখেন, "
+            "আর NexaPilot ডিলের ধাপ, সঠিক ফি, হিসাব-নিকাশ, গ্রুপের নিয়ম, মডারেশন ও প্রাইভেট অ্যাডমিন নোটিফিকেশন পরিচালনা করে।"
         )
         r.line("")
-
-        r.line(f"Plan: {ent['plan_name']}", icon=plan_icon)
-        r.line(f"Time Left: {ent['remaining_text']}", icon="timer")
-
-        max_acc = ent["max_accounts"]
-        if dash.get("connected"):
-            uid = int(dash["uid"])
-            live = uid in self.manager.active_clients
-            uname = f"@{dash['username']}" if dash.get("username") else str(uid)
-            r.line(
-                f"Account: {uname} ({'ONLINE' if live else 'OFFLINE'})",
-                icon="connected" if live else "disconnected",
-            )
-            r.line(
-                f"Slots: {dash['slots_used']}/{max_acc} | Active Auto Posts: {dash.get('running_campaigns', 0)}",
-                icon="stat",
-            )
-            r.line(
-                f"My Messages: {dash.get('templates_count', 0)}/{ent['max_templates']} | Schedules: {dash.get('schedules_count', 0)}",
-                icon="tpl",
-            )
-        else:
-            r.line(
-                f"Account: Not Connected (0/{max_acc})",
-                icon="disconnected",
-            )
-
-        r.line("")
-        if not ent["is_active"]:
-            r.line("Your plan is expired. Upgrade or refer friends to resume automation!", icon="expired")
-        else:
-            r.line("Manage everything directly here — no Saved Messages needed.", icon="fire")
+        r.line("নিচের বাটন থেকে আপনার গ্রুপ যুক্ত করুন অথবা আপনার পরিচালিত গ্রুপের কন্ট্রোল প্যানেল খুলুন:")
         return r, self._main_menu_kb(ent)
 
     # -- /start Handler (Force-Join + Referral Deep Link + Claimable 7-Day Trial) --
@@ -4254,6 +4224,18 @@ class NexaPilotBot:
                 "display_name": display_name_full,
             }
 
+        # Lazily sync Telegram owner/admins once per TTL so existing groups (@tedtbuysell) are auto-discovered in Panel
+        if self._group_agent is not None:
+            try:
+                await self._group_agent.sync_group_admins(
+                    gid,
+                    force=False,
+                    group_title=str(getattr(chat, "title", "") or ""),
+                    group_username=getattr(chat, "username", None),
+                )
+            except Exception:
+                pass
+
         # 1. Backup Slash Commands (/deal, /trx, /warn, /mute, /ban, /scammer, Rose commands)
         if txt.startswith("/") and self._escrow_cmd_router is not None:
             reply_msg = getattr(message, "reply_to_message", None)
@@ -4708,25 +4690,25 @@ class NexaPilotBot:
         """Button-by-button handler for Bengali-first Group Onboarding, Plans & Per-Group Control Panel."""
         svc = getattr(self, "_group_panel_service", None)
         if svc is None:
-            r = RichText().line("⚠️ গ্রুপ কন্ট্রোল প্যানেল এখন লোড হচ্ছে, একটু পর আবার চেষ্টা করুন।", icon="warn")
+            r = RichText().line("⚠️ গ্রুপ কন্ট্রোল প্যানেল এখন লোড হচ্ছে, একটু পর আবার চেষ্টা করুন।")
             await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("⬅️ হোম", "np:home", "home", style="primary")]]))
             return
 
         parts = data.split(":")
         action = parts[2] if len(parts) > 2 else "mygroups"
 
-        # 1. "➕ আমাকে কেনাবেচা গ্রুপে যুক্ত করুন" -> Step 1: Choose Plan
+        # 1. "➕ আমাকে কেনাবেচা গ্রুপে যুক্ত করুন" -> Step 1: Choose Plan (with consistent group-count limits!)
         if action == "add":
             plans = await svc.list_plans()
             r = RichText()
-            r.line("➕ আমাকে আপনার কেনাবেচা গ্রুপে যুক্ত করুন", icon="spark")
+            r.line("➕ আমাকে আপনার কেনাবেচা গ্রুপে যুক্ত করুন")
             r.line("প্রথমে আপনার গ্রুপের জন্য একটি প্ল্যান বেছে নিন (ফ্রি ট্রায়াল দিয়ে কোনো টাকা ছাড়াই শুরু করতে পারবেন):")
             r.line("")
             rows: list[list[InlineKeyboardButton]] = []
             for p in plans:
                 price_txt = "ফ্রি" if float(p["price_bdt"]) <= 0 else f"{float(p['price_bdt']):.0f} টাকা/{p['duration_days']} দিন"
                 r.line(
-                    f"• {p['display_name_bn']} — {price_txt} | {p['max_escrow_admins']} অ্যাডমিন | {p['monthly_deal_limit']} ডিল/মাস"
+                    f"• {p['display_name_bn']} — {price_txt} | {p['max_groups']} গ্রুপ | {p['max_escrow_admins']} অ্যাডমিন | {p['monthly_deal_limit']} ডিল/মাস"
                 )
                 rows.append([make_button(f"বেছে নিন: {p['display_name_bn']} ({price_txt})", f"np:gp:addplan:{p['plan_code']}", "approve", style="success" if p["plan_code"] == "trial" else "primary")])
             rows.append([make_button("⬅️ হোম মেনু", "np:home", "home", style="primary")])
@@ -4738,7 +4720,7 @@ class NexaPilotBot:
             plan_code = parts[3]
             info = svc.build_add_to_group_link(plan_code)
             r = RichText()
-            r.line(f"🚀 গ্রুপে NexaPilot যুক্ত করুন ({plan_code.upper()})", icon="spark")
+            r.line(f"🚀 গ্রুপে NexaPilot যুক্ত করুন ({plan_code.upper()})")
             r.line(info["guide_bn"])
             rows = [
                 [InlineKeyboardButton("➕ টেলিগ্রাম গ্রুপে Admin হিসেবে যুক্ত করুন", url=info["add_group_url"])],
@@ -4752,7 +4734,7 @@ class NexaPilotBot:
         if action == "plans":
             plans = await svc.list_plans()
             r = RichText()
-            r.line("💎 গ্রুপ প্ল্যান ও ডিল ফি", icon="premium")
+            r.line("💎 গ্রুপ প্ল্যান ও ডিল ফি")
             r.line("প্রতিটি ডিলের Escrow ফি: ১,০০০ টাকা পর্যন্ত নির্দিষ্ট ২০ টাকা, আর ১,০০০ টাকার উপরে ২% (ক্রেতা/বিক্রেতা/ভাগাভাগি যেকোনোভাবে)।")
             r.line("")
             for p in plans:
@@ -4769,7 +4751,7 @@ class NexaPilotBot:
         # 4. "❓ সাহায্য / কিভাবে কাজ করে"
         if action == "help":
             r = RichText()
-            r.line("❓ NexaPilot কিভাবে কাজ করে?", icon="info")
+            r.line("❓ NexaPilot কিভাবে কাজ করে?")
             r.line("১) গ্রুপ ওনার '➕ আমাকে কেনাবেচা গ্রুপে যুক্ত করুন' চেপে বটকে Admin হিসেবে গ্রুপে যোগ করবেন।")
             r.line("২) গ্রুপের সদস্যরা কোনো কমান্ড বা আইডি ছাড়াই স্বাভাবিক বাংলা/Banglish-এ ডিল করতে পারবেন।")
             r.line("৩) ডিলের সব কথা ও পেমেন্ট নির্দেশনা (মাস্কড ওয়ালেটসহ) গ্রুপেই থাকবে; ভেরিফাইড অ্যাডমিন টাকা ধরে রাখবেন।")
@@ -4781,14 +4763,23 @@ class NexaPilotBot:
             await self.edit_ui(cq, r, InlineKeyboardMarkup(rows))
             return
 
-        # 5. "🏠 আমার গ্রুপসমূহ" / "📊 হিসাব-নিকাশ" / "🛡 Admin প্যানেল"
+        # 5. Distinct flows for "🏠 আমার গ্রুপসমূহ", "📊 হিসাব-নিকাশ", and "🛡 Admin প্যানেল"
         if action in ("mygroups", "accounting", "adminpanel"):
             managed = await svc.list_user_managed_groups(user_id)
-            r = RichText()
-            r.line("🏠 আমার পরিচালিত গ্রুপসমূহ", icon="home")
             if not managed:
-                r.line("আপনার নামে এখনো কোনো গ্রুপ যুক্ত করা হয়নি।")
-                r.line("আপনার কেনাবেচা গ্রুপে NexaPilot যুক্ত করতে নিচের বাটনে চাপুন:")
+                headings = {
+                    "mygroups": "🏠 আমার পরিচালিত গ্রুপসমূহ",
+                    "accounting": "📊 হিসাব-নিকাশ",
+                    "adminpanel": "🛡 Admin প্যানেল",
+                }
+                empty_notes = {
+                    "mygroups": "আপনার পরিচালিত কোনো গ্রুপ এখনো সিঙ্ক বা যুক্ত হয়নি। বট ইতিমধ্যে কোনো গ্রুপে অ্যাডমিন থাকলে ওই গ্রুপে যেকোনো একটি মেসেজ দিন অথবা নিচ থেকে নতুন গ্রুপ যুক্ত করুন।",
+                    "accounting": "হিসাব-নিকাশ দেখার মতো কোনো পরিচালিত গ্রুপ এখনো পাওয়া যায়নি। আগে আপনার গ্রুপটি যুক্ত বা সিঙ্ক করুন।",
+                    "adminpanel": "Admin প্যানেল দেখার মতো কোনো পরিচালিত গ্রুপ এখনো পাওয়া যায়নি। আগে আপনার গ্রুপটি যুক্ত বা সিঙ্ক করুন।",
+                }
+                r = RichText()
+                r.line(headings[action])
+                r.line(empty_notes[action])
                 rows = [
                     [make_button("➕ আমাকে কেনাবেচা গ্রুপে যুক্ত করুন", "np:gp:add", "add", style="success")],
                     [make_button("⬅️ হোম মেনু", "np:home", "home", style="primary")],
@@ -4796,20 +4787,45 @@ class NexaPilotBot:
                 await self.edit_ui(cq, r, InlineKeyboardMarkup(rows))
                 return
 
+            # If user manages exactly 1 group, jump DIRECTLY to Accounting or Admin Panel!
+            if len(managed) == 1 and action in ("accounting", "adminpanel"):
+                only_gid = int(managed[0]["group_chat_id"])
+                target_act = "acct" if action == "accounting" else "admins"
+                await self._handle_group_panel_callback(cq, user_id, f"np:gp:{target_act}:{only_gid}")
+                return
+
+            if action in ("accounting", "adminpanel"):
+                title_lbl = "📊 হিসাব-নিকাশ — গ্রুপ বেছে নিন" if action == "accounting" else "🛡 Admin প্যানেল — গ্রুপ বেছে নিন"
+                target_act = "acct" if action == "accounting" else "admins"
+                r = RichText().line(title_lbl)
+                rows = []
+                for g in managed[:8]:
+                    gid = int(g["group_chat_id"])
+                    r.line(f"• {g['group_title']} [{g['role_label_bn']}] | ওনার: {g.get('owner_label') or 'সিঙ্ক হয়নি'}")
+                    rows.append([make_button(f"{g['group_title']} ({g['role_label_bn']})", f"np:gp:{target_act}:{gid}", "stat" if target_act == "acct" else "shield", style="primary")])
+                rows.append([make_button("⬅️ হোম মেনু", "np:home", "home", style="primary")])
+                await self.edit_ui(cq, r, InlineKeyboardMarkup(rows))
+                return
+
+            # "🏠 আমার গ্রুপসমূহ" list view
+            r = RichText()
+            r.line("🏠 আমার পরিচালিত গ্রুপসমূহ")
             rows = []
             for g in managed[:8]:
                 gid = int(g["group_chat_id"])
-                exp_s = str(g.get("expires_at") or "Active")[:10]
+                exp_s = str(g.get("expires_at") or ("Unclaimed" if g.get("needs_claim") else "Active"))[:10]
+                owner_s = f" | ওনার: {g['owner_label']}" if g.get("owner_label") else ""
                 r.line(
-                    f"• {g['group_title']} [{g['role_label_bn']}] | প্ল্যান: {str(g['plan_code']).upper()} ({exp_s}) | "
-                    f"চলমান ডিল: {g['active_deals_count']} | আজকের ফি: {g['today_fee_bdt']:.0f} টাকা"
+                    f"• {g['group_title']} [আপনার ভূমিকা: {g['role_label_bn']}]{owner_s}\n"
+                    f"  প্ল্যান: {str(g['plan_code']).upper()} ({exp_s}) | চলমান ডিল: {g['active_deals_count']} | আজকের ফি: {g['today_fee_bdt']:.0f} টাকা"
                 )
-                rows.append(
-                    [
-                        make_button(f"প্যানেল খুলুন: {str(g['group_title'])[:16]}", f"np:gp:open:{gid}", "spark", style="success"),
-                        make_button("হিসাব", f"np:gp:acct:{gid}", "stat", style="primary"),
-                    ]
-                )
+                first_row = [
+                    make_button(f"প্যানেল খুলুন: {str(g['group_title'])[:14]}", f"np:gp:open:{gid}", "approve", style="success"),
+                    make_button("হিসাব", f"np:gp:acct:{gid}", "stat", style="primary"),
+                ]
+                if g.get("needs_claim"):
+                    rows.append([make_button(f"✅ সেটআপ/ক্লেইম করুন: {str(g['group_title'])[:16]}", f"np:gp:claim:{gid}", "approve", style="success")])
+                rows.append(first_row)
                 rows.append(
                     [
                         make_button("Admin", f"np:gp:admins:{gid}", "shield", style="primary"),
@@ -4828,12 +4844,36 @@ class NexaPilotBot:
             except ValueError:
                 return
             try:
+                if action == "claim":
+                    synced = await self._fetch_telegram_group_admins(gid)
+                    bp: dict[str, Any] = {}
+                    for a in synced:
+                        if a.get("is_self"):
+                            bp = {
+                                "is_admin": True,
+                                "can_delete_messages": bool(a.get("can_delete_messages")),
+                                "can_restrict_members": bool(a.get("can_restrict_members")),
+                                "can_pin_messages": bool(a.get("can_pin_messages")),
+                            }
+                    cl = await svc.claim_existing_group(
+                        group_chat_id=gid,
+                        actor_user_id=user_id,
+                        synced_admins=synced or None,
+                        bot_permissions=bp or None,
+                    )
+                    r = RichText()
+                    r.line(f"✅ {cl['profile'].get('group_title') or 'গ্রুপ'} সফলভাবে যুক্ত ও সিঙ্ক হয়েছে!")
+                    r.line(f"আপনার ভূমিকা: {cl['role'].upper()} | প্ল্যান: {str(cl['subscription']['plan_code']).upper()}")
+                    await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("🏠 কন্ট্রোল প্যানেল খুলুন", f"np:gp:open:{gid}", "approve", style="success")]]))
+                    return
+
                 if action == "open":
                     dash = await svc.get_group_panel_section(gid, user_id, "dashboard")
                     k = dash["kpis"]
+                    role_bn = "Owner (Master)" if dash["role"] == "owner" else "Admin"
                     r = RichText()
-                    r.line(f"🏠 {dash['group_title']} — কন্ট্রোল প্যানেল", icon="brand")
-                    r.line(f"ভূমিকা: {dash['role'].upper()} | প্ল্যান: {str(dash['plan'].get('plan_code') or 'trial').upper()} ({dash['plan'].get('status')})")
+                    r.line(f"🏠 {dash['group_title']} — কন্ট্রোল প্যানেল")
+                    r.line(f"আপনার ভূমিকা: {role_bn} | প্ল্যান: {str(dash['plan'].get('plan_code') or 'trial').upper()} ({dash['plan'].get('status')})")
                     r.line(f"চলমান ডিল: {k['active_deals']} | সম্পন্ন: {k['completed_deals']} | ডিসপিউট: {k['disputed_deals']}")
                     r.line(f"হোল্ড টাকা: {k['held_amount_bdt']:.0f} ৳ | রিলিজড: {k['released_amount_bdt']:.0f} ৳ | মোট ফি: {k['total_fee_bdt']:.0f} ৳")
                     r.line(f"Telegram অ্যাডমিন: {k['telegram_admins_count']} | অনলাইন Escrow অ্যাডমিন: {k['escrow_admins_online']}")
@@ -4858,7 +4898,7 @@ class NexaPilotBot:
                 if action == "acct":
                     acct = await svc.get_group_accounting(gid, user_id)
                     r = RichText()
-                    r.line(f"📊 হিসাব-নিকাশ (Group {gid})", icon="stat")
+                    r.line(f"📊 হিসাব-নিকাশ (Group {gid})")
                     r.line(f"মোট ডিল: {acct['total_deals']} | সম্পন্ন: {acct['completed_deals']} | ডিসপিউট: {acct['disputed_deals']}")
                     r.line(f"হোল্ড টাকা: {acct['held_amount_bdt']:.0f} ৳ | রিলিজড: {acct['released_amount_bdt']:.0f} ৳")
                     r.line(f"মোট ফি আয়: {acct['total_fee_bdt']:.0f} ৳ (অ্যাডমিন শেয়ার: {acct['admin_fee_share_bdt']:.0f} ৳ | ওনার শেয়ার: {acct['owner_fee_share_bdt']:.0f} ৳)")
@@ -4868,12 +4908,14 @@ class NexaPilotBot:
                 if action == "admins":
                     adm = await svc.get_group_panel_section(gid, user_id, "admins")
                     r = RichText()
-                    r.line("🛡 গ্রুপ ওনার ও অ্যাডমিন তালিকা", icon="shield")
+                    r.line("🛡 গ্রুপ ওনার ও অ্যাডমিন তালিকা")
                     r.line(f"Telegram অ্যাডমিন ({len(adm['telegram_admins'])} জন):")
                     for a in adm["telegram_admins"][:10]:
                         lbl = f"@{a['username']}" if a.get("username") else str(a.get("display_name") or a.get("user_id"))
                         r.line(f"• {lbl} ({'Owner/Master' if a.get('is_owner') else 'Admin'})")
                     r.line(f"রেজিস্টার্ড Escrow অ্যাডমিন ({len(adm['escrow_admins'])} জন):")
+                    if not adm["escrow_admins"]:
+                        r.line("• এখনো কেউ Escrow অ্যাডমিন হিসেবে রেজিস্টার হননি। গ্রুপ ওনার স্বাভাবিক ভাষায় অ্যাড করতে পারবেন।")
                     for ea in adm["escrow_admins"][:10]:
                         r.line(f"• @{ea.get('username') or ea.get('telegram_user_id')} | ওয়ালেট: {ea.get('bkash_number') or ea.get('nagad_number') or 'সেট হয়নি'} | লিমিট: {ea.get('max_deal_amount')} ৳")
                     await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("⬅️ গ্রুপ প্যানেল", f"np:gp:open:{gid}", "back", style="primary")]]))
@@ -4884,10 +4926,10 @@ class NexaPilotBot:
                     sec = await svc.get_group_panel_section(gid, user_id, sec_name)
                     r = RichText()
                     if action == "rules":
-                        r.line(f"📜 নিয়ম ও AI এজেন্ট (v{sec.get('rules_version', 1)})", icon="info")
+                        r.line(f"📜 নিয়ম ও AI এজেন্ট (v{sec.get('rules_version', 1)})")
                         r.line(str(sec.get("rules_text") or "এখনো আলাদা নিয়ম যোগ করা হয়নি। গ্রুপে 'Nexa, mone rakho ...' বলে নিয়ম যোগ করতে পারবেন।"))
                     else:
-                        r.line("⚙️ গ্রুপ সেটিংস", icon="settings")
+                        r.line("⚙️ গ্রুপ সেটিংস")
                         r.line(f"ইনবক্স ডিল নীতি: {sec.get('inbox_deal_policy')}")
                         r.line(f"স্ট্যাটাস: {sec.get('onboarding_status')}")
                     await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("⬅️ গ্রুপ প্যানেল", f"np:gp:open:{gid}", "back", style="primary")]]))
@@ -4895,7 +4937,7 @@ class NexaPilotBot:
 
                 if action == "verify":
                     synced = await self._fetch_telegram_group_admins(gid)
-                    bp: dict[str, Any] = {}
+                    bp = {}
                     for a in synced:
                         if a.get("is_self"):
                             bp = {
@@ -4905,16 +4947,13 @@ class NexaPilotBot:
                                 "can_pin_messages": bool(a.get("can_pin_messages")),
                             }
                     res = await svc.recheck_bot_permissions(group_chat_id=gid, actor_user_id=user_id, bot_permissions=bp)
-                    r = RichText().line(res["message_bn"], icon="ok" if res["bot_permissions_ok"] else "warn")
+                    r = RichText().line(res["message_bn"])
                     await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("⬅️ গ্রুপ প্যানেল", f"np:gp:open:{gid}", "back", style="primary")]]))
                     return
 
                 if action == "activate":
                     res = await svc.activate_group(group_chat_id=gid, actor_user_id=user_id, post_announcement=True)
-                    r = RichText().line(
-                        "✅ গ্রুপ সফলভাবে চালু হয়েছে!" if res.get("activated") else str(res.get("message_bn")),
-                        icon="ok" if res.get("activated") else "warn",
-                    )
+                    r = RichText().line("✅ গ্রুপ সফলভাবে চালু হয়েছে!" if res.get("activated") else str(res.get("message_bn")))
                     if res.get("activated") and res.get("launch_announcement_bn"):
                         try:
                             await self.send_ui(gid, RichText().line(str(res["launch_announcement_bn"])))
@@ -4923,7 +4962,7 @@ class NexaPilotBot:
                     await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("⬅️ গ্রুপ প্যানেল", f"np:gp:open:{gid}", "back", style="primary")]]))
                     return
             except Exception as exc:
-                r = RichText().line(f"🚫 {exc}", icon="warn")
+                r = RichText().line(f"🚫 {exc}")
                 await self.edit_ui(cq, r, InlineKeyboardMarkup([[make_button("⬅️ আমার গ্রুপসমূহ", "np:gp:mygroups", "home", style="primary")]]))
                 return
 

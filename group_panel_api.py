@@ -37,12 +37,30 @@ def _get_panel_service() -> Any:
     return svc
 
 
+def _verified_uid(user: dict[str, Any]) -> int:
+    raw = user.get("owner_user_id")
+    if raw is None:
+        raw = user.get("id")
+    if raw is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="টেলিগ্রাম ইউজার পরিচয় যাচাই করা যায়নি। অনুগ্রহ করে Mini App বন্ধ করে আবার খুলুন।",
+        )
+    return int(raw)
+
+
 def _raise_http(exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
     if isinstance(exc, EscrowPermissionError):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     if isinstance(exc, EscrowValidationError):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    logger.exception("Group panel API unexpected error: %s", exc)
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="দুঃখিত, এই মুহূর্তে প্যানেল লোড করতে সমস্যা হয়েছে। অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।",
+    ) from exc
 
 
 # --- Request Schemas ---
@@ -95,24 +113,36 @@ class AdminPermissionsRequest(BaseModel):
 @router.get("/home")
 async def group_panel_home(user: dict[str, Any] = Depends(get_verified_user)) -> dict[str, Any]:
     svc = _get_panel_service()
-    uid = int(user["id"])
-    managed = await svc.list_user_managed_groups(uid)
-    plans = await svc.list_plans()
-    add_info = svc.build_add_to_group_link("trial")
-    return {
-        "ok": True,
-        "intro_bn": svc.get_home_intro_bn(),
-        "is_platform_owner": svc.esc.is_owner(uid),
-        "managed_groups": managed,
-        "plans": plans,
-        "add_to_group": add_info,
-    }
+    try:
+        uid = _verified_uid(user)
+        managed = await svc.list_user_managed_groups(uid)
+        plans = await svc.list_plans()
+        add_info = svc.build_add_to_group_link("trial")
+        return {
+            "ok": True,
+            "viewer": {
+                "user_id": uid,
+                "username": user.get("username"),
+                "first_name": user.get("first_name"),
+            },
+            "intro_bn": svc.get_home_intro_bn(),
+            "is_platform_owner": svc.esc.is_owner(uid),
+            "managed_groups": managed,
+            "plans": plans,
+            "add_to_group": add_info,
+        }
+    except Exception as exc:
+        _raise_http(exc)
 
 
 @router.get("/plans")
 async def group_panel_plans(user: dict[str, Any] = Depends(get_verified_user)) -> dict[str, Any]:
     svc = _get_panel_service()
-    return {"ok": True, "plans": await svc.list_plans(), "add_to_group": svc.build_add_to_group_link("trial")}
+    try:
+        _verified_uid(user)
+        return {"ok": True, "plans": await svc.list_plans(), "add_to_group": svc.build_add_to_group_link("trial")}
+    except Exception as exc:
+        _raise_http(exc)
 
 
 @router.post("/groups/{group_chat_id}/claim")
@@ -141,7 +171,7 @@ async def claim_existing_group(
     try:
         return await svc.claim_existing_group(
             group_chat_id=group_chat_id,
-            actor_user_id=int(user["id"]),
+            actor_user_id=_verified_uid(user),
             group_title=body.group_title,
             group_username=body.group_username,
             synced_admins=synced_admins,
@@ -159,7 +189,7 @@ async def get_group_panel_section(
 ) -> dict[str, Any]:
     svc = _get_panel_service()
     try:
-        data = await svc.get_group_panel_section(group_chat_id, int(user["id"]), section)
+        data = await svc.get_group_panel_section(group_chat_id, _verified_uid(user), section)
         return {"ok": True, **data}
     except Exception as exc:
         _raise_http(exc)
@@ -172,7 +202,7 @@ async def export_group_accounting_csv(
 ) -> Response:
     svc = _get_panel_service()
     try:
-        csv_text = await svc.export_group_accounting_csv(group_chat_id, int(user["id"]))
+        csv_text = await svc.export_group_accounting_csv(group_chat_id, _verified_uid(user))
         return Response(
             content=csv_text,
             media_type="text/csv; charset=utf-8",
@@ -192,7 +222,7 @@ async def save_wizard_step(
     try:
         return await svc.advance_wizard_step(
             group_chat_id=group_chat_id,
-            actor_user_id=int(user["id"]),
+            actor_user_id=_verified_uid(user),
             step=body.step,
             step_data=body.step_data,
         )
@@ -210,7 +240,7 @@ async def activate_group(
     try:
         res = await svc.activate_group(
             group_chat_id=group_chat_id,
-            actor_user_id=int(user["id"]),
+            actor_user_id=_verified_uid(user),
             post_announcement=body.post_announcement,
         )
         bot = _panel_runtime.get("bot")
@@ -249,7 +279,7 @@ async def verify_bot_perms(
     try:
         return await svc.recheck_bot_permissions(
             group_chat_id=group_chat_id,
-            actor_user_id=int(user["id"]),
+            actor_user_id=_verified_uid(user),
             bot_permissions=bot_perms,
         )
     except Exception as exc:
@@ -266,7 +296,7 @@ async def update_group_settings(
     try:
         return await svc.update_group_settings(
             group_chat_id=group_chat_id,
-            actor_user_id=int(user["id"]),
+            actor_user_id=_verified_uid(user),
             updates=body.updates,
         )
     except Exception as exc:
@@ -283,7 +313,7 @@ async def set_admin_permissions(
     try:
         rec = await svc.set_admin_panel_permissions(
             group_chat_id=group_chat_id,
-            owner_user_id=int(user["id"]),
+            owner_user_id=_verified_uid(user),
             target_admin_id=body.target_admin_id,
             permissions=body.permissions,
         )
@@ -299,7 +329,7 @@ async def start_group_trial(
 ) -> dict[str, Any]:
     svc = _get_panel_service()
     try:
-        sub = await svc.activate_trial(group_chat_id, int(user["id"]))
+        sub = await svc.activate_trial(group_chat_id, _verified_uid(user))
         return {"ok": True, "subscription": sub}
     except Exception as exc:
         _raise_http(exc)
@@ -315,7 +345,7 @@ async def submit_group_billing(
     try:
         pay = await svc.submit_plan_payment(
             group_chat_id=group_chat_id,
-            payer_user_id=int(user["id"]),
+            payer_user_id=_verified_uid(user),
             plan_code=body.plan_code,
             payment_method=body.payment_method,
             amount_bdt=body.amount_bdt,
@@ -334,7 +364,7 @@ async def test_group_agent_question(
 ) -> dict[str, Any]:
     svc = _get_panel_service()
     try:
-        await svc.authorize_group_panel(group_chat_id, int(user["id"]), required_perm="can_manage_rules")
+        await svc.authorize_group_panel(group_chat_id, _verified_uid(user), required_perm="can_manage_rules")
         agent = _panel_runtime.get("group_agent") or svc.group_agent
         if agent is None:
             return {"ok": True, "reply_text": "Agent is initializing."}
@@ -343,7 +373,7 @@ async def test_group_agent_question(
             GroupAgentMessage(
                 group_chat_id=group_chat_id,
                 group_title=str(prof.get("group_title") or f"Group {group_chat_id}"),
-                sender_id=int(user["id"]),
+                sender_id=_verified_uid(user),
                 sender_username=user.get("username"),
                 text=f"Nexa, {body.question.strip()}",
             )
@@ -359,7 +389,7 @@ async def test_group_agent_question(
 async def platform_overview(user: dict[str, Any] = Depends(get_verified_user)) -> dict[str, Any]:
     svc = _get_panel_service()
     try:
-        return {"ok": True, **(await svc.get_platform_overview(int(user["id"])))}
+        return {"ok": True, **(await svc.get_platform_overview(_verified_uid(user)))}
     except Exception as exc:
         _raise_http(exc)
 
@@ -373,7 +403,7 @@ async def review_platform_payment(
     svc = _get_panel_service()
     try:
         res = await svc.review_plan_payment(
-            platform_owner_id=int(user["id"]),
+            platform_owner_id=_verified_uid(user),
             payment_id=payment_id,
             approve=body.approve,
             note=body.note,
@@ -392,7 +422,7 @@ async def update_platform_plan(
     svc = _get_panel_service()
     try:
         plan = await svc.update_plan_config(
-            platform_owner_id=int(user["id"]),
+            platform_owner_id=_verified_uid(user),
             plan_code=plan_code,
             updates=body.updates,
         )

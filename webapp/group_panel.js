@@ -70,6 +70,8 @@
     openSheet("🏠 কেনাবেচা গ্রুপ প্যানেল", `<div class="skeleton" style="height:120px;"></div>`);
     try {
       const data = await gpFetch("/home");
+      const viewer = data.viewer || {};
+      const viewerName = viewer.first_name || (viewer.username ? `@${viewer.username}` : "ইউজার");
       const groups = data.managed_groups || [];
       const addUrl = (data.add_to_group && data.add_to_group.add_group_url) || "#";
 
@@ -77,7 +79,7 @@
       if (!groups.length) {
         groupsHtml = `
           <div class="card" style="padding:14px; margin-top:12px;">
-            <p style="margin:0 0 10px 0; font-size:14px;">আপনার পরিচালিত কোনো গ্রুপ এখনো যুক্ত হয়নি। নিচের বাটনে চেপে আপনার কেনাবেচা গ্রুপে NexaPilot যুক্ত করুন।</p>
+            <p style="margin:0 0 10px 0; font-size:14px;">আপনার পরিচালিত কোনো গ্রুপ এখনো সিঙ্ক হয়নি। বট ইতিমধ্যে গ্রুপে অ্যাডমিন থাকলে ওই গ্রুপে যেকোনো মেসেজ দিন অথবা নিচের বাটনে চেপে যুক্ত করুন।</p>
           </div>`;
       } else {
         groupsHtml = groups
@@ -89,9 +91,15 @@
               <span class="badge">${esc(g.role_label_bn)}</span>
             </div>
             <div style="font-size:12px; opacity:0.85; margin:6px 0 10px 0;">
+              ${g.owner_label ? `ওনার (Master): <b>${esc(g.owner_label)}</b> • ` : ""}
               প্ল্যান: <b>${esc(String(g.plan_code || "trial").toUpperCase())}</b> (${esc(g.plan_status)}) •
               চলমান ডিল: <b>${g.active_deals_count}</b> • আজকের ফি: <b>${g.today_fee_bdt} ৳</b>
             </div>
+            ${
+              g.needs_claim
+                ? `<button class="btn btn-primary" style="width:100%; background:#10B981; margin-bottom:8px;" onclick="window.NexaGroupPanel.claimGroup(${g.group_chat_id}, '${esc(g.group_title)}')">✅ গ্রুপ ক্লেইম ও সেটআপ করুন</button>`
+                : ""
+            }
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
               <button class="btn btn-primary" onclick="window.NexaGroupPanel.openGroup(${g.group_chat_id}, 'dashboard')">প্যানেল খুলুন</button>
               <button class="btn btn-ghost" onclick="window.NexaGroupPanel.openGroup(${g.group_chat_id}, 'accounting')">📊 হিসাব</button>
@@ -116,18 +124,36 @@
       openSheet(
         "🏠 কেনাবেচা গ্রুপ প্যানেল",
         `
+        <div style="font-size:12px; opacity:0.8; margin-bottom:8px;">👤 লগইন অ্যাকাউন্ট: <b>${esc(viewerName)}</b></div>
         <p style="font-size:13px; line-height:1.5; margin-top:0;">${esc(data.intro_bn)}</p>
         <a href="${esc(addUrl)}" target="_blank" class="btn btn-primary" style="display:block; text-align:center; background:#10B981; border-color:#10B981; margin-bottom:12px;">
           ➕ আমাকে কেনাবেচা গ্রুপে যুক্ত করুন
         </a>
         <h4 style="margin:12px 0 4px 0;">🏠 আমার গ্রুপসমূহ (${groups.length})</h4>
         ${groupsHtml}
-        <h4 style="margin:16px 0 4px 0;">💎 প্ল্যান ও ফি</h4>
+        <h4 style="margin:16px 0 4px 0;">💎 গ্রুপ প্ল্যান ও ফি</h4>
         <div class="card" style="padding:12px;">${plansHtml}</div>
       `
       );
     } catch (err) {
-      openSheet("🏠 কেনাবেচা গ্রুপ প্যানেল", `<p style="color:#ef4444;">⚠️ ${esc(err.message)}</p>`);
+      openSheet(
+        "🏠 কেনাবেচা গ্রুপ প্যানেল",
+        `<p style="color:#ef4444; font-size:14px;">⚠️ ${esc(err.message || "প্যানেল লোড করা যায়নি।")}</p>
+         <button class="btn btn-primary" style="width:100%;" onclick="window.NexaGroupPanel.openHome()">🔄 আবার চেষ্টা করুন</button>`
+      );
+    }
+  }
+
+  async function claimGroup(gid, title) {
+    try {
+      await gpFetch(`/groups/${gid}/claim`, {
+        method: "POST",
+        body: JSON.stringify({ group_title: title || "" }),
+      });
+      showToast("✅ গ্রুপ সফলভাবে ক্লেইম ও সিঙ্ক হয়েছে!", "ok");
+      openGroup(gid, "dashboard");
+    } catch (e) {
+      showToast(e.message, "err");
     }
   }
 
@@ -314,6 +340,7 @@
 
   window.NexaGroupPanel = {
     openHome: openGroupPanelHome,
+    claimGroup,
     openGroup,
     verifyPerms,
     activateGroup,

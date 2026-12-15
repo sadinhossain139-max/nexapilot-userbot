@@ -948,27 +948,53 @@ class GroupPanelService:
     # 5. Per-Group Authorization & Managed Groups List
     # ------------------------------------------------------------------
 
+    async def _ensure_group_admins_synced(self, gid: int) -> dict[str, Any]:
+        """Ensure a discovered group has synced Telegram owner/admins when group_agent is attached."""
+        prof = await self.store.get_group_agent_profile(gid) or {}
+        if not prof.get("telegram_admins") and self.group_agent is not None:
+            try:
+                synced = await self.group_agent.sync_group_admins(
+                    gid,
+                    force=True,
+                    group_title=str(prof.get("group_title") or ""),
+                    group_username=prof.get("group_username"),
+                )
+                if synced:
+                    return synced
+            except Exception as exc:
+                logger.debug("Auto-sync admins skipped for group %s: %s", gid, exc)
+        return prof
+
     async def authorize_group_panel(
         self, group_chat_id: int, user_id: int, *, required_perm: str | None = None
     ) -> dict[str, Any]:
         """
         Strict server-side per-group authorization check:
-        - Platform Owner or Telegram Group Owner (Master) -> FULL access (`role='owner'`).
-        - Verified Telegram Admin -> ONLY owner-granted permissions in `group_panel_permissions`.
-        - Ordinary member -> DENIED (`EscrowPermissionError`)!
+        - Role is ALWAYS computed per group from synced Telegram Owner/Admins:
+          * Telegram Group Creator/Owner (`telegram_owner_id`) -> `role='owner'` (Owner / Master, full access).
+          * Verified Telegram Group Admin -> `role='admin'` (admin-scoped by `group_panel_permissions`),
+            NEVER falsely labelled `owner` even if the user is a platform admin!
+          * Ordinary member -> DENIED (`EscrowPermissionError`)!
+        - Platform Owner fallback applies ONLY when Telegram owner has not been synced yet.
         """
         gid = int(group_chat_id)
         uid = int(user_id)
-        prof = await self.store.get_group_agent_profile(gid) or {}
+        prof = await self._ensure_group_admins_synced(gid)
 
-        is_platform_owner = self.esc.is_owner(uid)
         tg_owner_id = prof.get("telegram_owner_id")
-        is_group_owner = is_platform_owner or (tg_owner_id is not None and int(tg_owner_id) == uid)
+        tg_admins = list(prof.get("telegram_admins") or [])
+        has_synced_owner = tg_owner_id is not None or any(a.get("is_owner") for a in tg_admins)
+
+        is_group_owner = tg_owner_id is not None and int(tg_owner_id) == uid
         if not is_group_owner:
-            for a in (prof.get("telegram_admins") or []):
+            for a in tg_admins:
                 if a.get("is_owner") and int(a.get("user_id") or 0) == uid:
                     is_group_owner = True
                     break
+
+        # Only fall back to platform owner when Telegram owner has NOT been synced for this group yet
+        if not is_group_owner and not has_synced_owner and self.esc.is_owner(uid):
+            is_group_owner = True
 
         if is_group_owner:
             return {
@@ -985,7 +1011,7 @@ class GroupPanelService:
             }
 
         # Check Telegram Admin status + explicit panel permissions
-        is_tg_admin = any(int(a.get("user_id") or 0) == uid for a in (prof.get("telegram_admins") or []))
+        is_tg_admin = any(int(a.get("user_id") or 0) == uid for a in tg_admins)
         if not is_tg_admin:
             raise EscrowPermissionError("🚫 শুধুমাত্র এই গ্রুপের Owner বা ভেরিফাইড Admin-রাই কন্ট্রোল প্যানেল দেখতে পারবেন।")
 
@@ -1029,16 +1055,34 @@ class GroupPanelService:
         await self._audit(owner_user_id, "owner", "panel_permissions_updated", gid, {"target_admin_id": target_admin_id})
         return rec
 
-    async def list_user_managed_groups(self, user_id: int) -> list[dict[str, Any]]:
-        """Return ONLY groups where `user_id` is Owner/Master or Telegram Admin (strict per-group isolation!)."""
-        uid = int(user_id)
+    async def _discover_known_group_ids(self) -> set[int]:
+        """Discover all existing groups where NexaPilot has presence (profiles, settings, deals, onboarding, memory)."""
         candidate_gids: set[int] = set(self._onboarding.keys()) | set(self._subscriptions.keys())
         if hasattr(self.store, "group_agent_profiles"):
             candidate_gids |= set(getattr(self.store, "group_agent_profiles").keys())
-        elif self._has_supabase():
-            for r in self._sb_select_all("group_agent_profiles"):
-                if r.get("group_chat_id") is not None:
-                    candidate_gids.add(int(r["group_chat_id"]))
+        if hasattr(self.store, "group_settings"):
+            candidate_gids |= set(getattr(self.store, "group_settings").keys())
+        if self._has_supabase():
+            for tbl in ("group_agent_profiles", "group_settings", "group_onboarding_states", "group_subscriptions"):
+                for r in self._sb_select_all(tbl):
+                    if r.get("group_chat_id") is not None and int(r["group_chat_id"]) < 0:
+                        candidate_gids.add(int(r["group_chat_id"]))
+        # Also discover from recent escrow deals (e.g. existing @tedtbuysell deals!)
+        try:
+            for d in await self.store.list_deals(limit=200):
+                dgid = d.get("group_chat_id")
+                if dgid is not None and int(dgid) < 0:
+                    candidate_gids.add(int(dgid))
+        except Exception:
+            pass
+        if self.group_agent is not None:
+            candidate_gids |= set(getattr(self.group_agent, "_admin_sync_ts", {}).keys())
+        return {g for g in candidate_gids if int(g) < 0}
+
+    async def list_user_managed_groups(self, user_id: int) -> list[dict[str, Any]]:
+        """Return ONLY groups where `user_id` is Owner/Master or verified Telegram Admin (auto-syncing existing groups!)."""
+        uid = int(user_id)
+        candidate_gids = await self._discover_known_group_ids()
 
         managed: list[dict[str, Any]] = []
         today_prefix = _now_utc().strftime("%Y-%m-%d")
@@ -1050,6 +1094,15 @@ class GroupPanelService:
             prof = await self.store.get_group_agent_profile(gid) or {}
             plan_st = self.check_group_plan_status(gid)
             ob = self._onboarding.get(gid) or {}
+            owner_entry = next(
+                (a for a in (prof.get("telegram_admins") or []) if a.get("is_owner") or int(a.get("user_id") or 0) == int(prof.get("telegram_owner_id") or -1)),
+                None,
+            )
+            owner_label = (
+                format_user_mention(owner_entry.get("user_id"), owner_entry.get("username"), owner_entry.get("display_name"))
+                if owner_entry
+                else None
+            )
             deals = [d for d in await self.store.list_deals(limit=200) if int(d.get("group_chat_id") or 0) == gid]
             active_deals = [d for d in deals if d.get("status") not in ("released", "cancelled", "refunded")]
             today_fee = sum(
@@ -1057,6 +1110,7 @@ class GroupPanelService:
                 for d in deals
                 if d.get("status") == "released" and str(d.get("updated_at") or d.get("created_at") or "").startswith(today_prefix)
             )
+            is_claimed = gid in self._subscriptions or gid in self._onboarding
             managed.append(
                 {
                     "group_chat_id": gid,
@@ -1064,10 +1118,12 @@ class GroupPanelService:
                     "group_username": prof.get("group_username") or ob.get("group_username"),
                     "role": auth["role"],
                     "role_label_bn": "Owner (Master)" if auth["role"] == "owner" else "Admin",
+                    "owner_label": owner_label,
                     "plan_code": plan_st.get("plan_code") or "trial",
-                    "plan_status": plan_st.get("status"),
+                    "plan_status": plan_st.get("status") or ("unclaimed" if not is_claimed else "active"),
                     "expires_at": plan_st.get("expires_at"),
-                    "onboarding_status": ob.get("status", "active"),
+                    "onboarding_status": ob.get("status", "unclaimed" if not is_claimed else "active"),
+                    "needs_claim": not is_claimed,
                     "active_deals_count": len(active_deals),
                     "today_fee_bdt": round(today_fee, 2),
                     "bot_permissions_ok": bool(ob.get("bot_permissions_ok", True)),
