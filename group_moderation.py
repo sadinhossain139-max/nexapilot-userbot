@@ -596,12 +596,15 @@ class GroupModerationService:
             "captcha_enabled": False,
             "federation_id": None,
             "context_ai_enabled": True,
+            "show_full_wallet_in_group": False,
         }
 
     async def update_group_settings(
         self, *, group_chat_id: int, actor_id: int, **fields: Any
     ) -> dict[str, Any]:
         role = await self._require_admin_or_owner(actor_id, "update_group_settings")
+        if "show_full_wallet_in_group" in fields:
+            self._require_owner(actor_id, "show_full_wallet_in_group")
         allowed_keys = {
             "welcome_text",
             "rules_text",
@@ -612,6 +615,7 @@ class GroupModerationService:
             "forward_lock",
             "captcha_enabled",
             "context_ai_enabled",
+            "show_full_wallet_in_group",
         }
         clean = {k: v for k, v in fields.items() if k in allowed_keys}
         if not clean:

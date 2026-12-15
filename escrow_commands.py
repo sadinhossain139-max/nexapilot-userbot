@@ -17,6 +17,7 @@ logger = logging.getLogger("nexapilot.escrow_commands")
 SLASH_COMMANDS: frozenset[str] = frozenset(
     {
         "deal",
+        "trx",
         "warn",
         "mute",
         "ban",
@@ -37,6 +38,8 @@ SLASH_COMMANDS: frozenset[str] = frozenset(
     }
 )
 
+GROUP_ONLY_ESCROW_COMMANDS: frozenset[str] = frozenset({"deal", "trx", "rate", "vote"})
+
 
 def parse_command(text: str) -> tuple[str, str]:
     """Extract normalized slash command name (without leading / or @botname) and argument string."""
@@ -51,9 +54,9 @@ def parse_command(text: str) -> tuple[str, str]:
 
 class EscrowSlashCommandRouter:
     """
-    Phase 2 Slash Command Router (/deal, /warn, /mute, /ban, /scammer + Rose-replacement commands).
+    Phase 2 Slash Command Router (/deal, /trx, /warn, /mute, /ban, /scammer + Rose-replacement commands).
     Runs ALONGSIDE inline buttons, AI Agent, and Mini App (never replaces them).
-    Strictly enforces Owner/Admin permissions on every restricted command.
+    Strictly enforces GROUP-ONLY escrow rule and Owner/Admin permissions on every restricted command.
     """
 
     def __init__(
@@ -80,9 +83,23 @@ class EscrowSlashCommandRouter:
         if cmd not in SLASH_COMMANDS:
             return {"handled": False, "ok": False, "reply": ""}
 
+        # Owner Rule (2026-12-15): Escrow deals & money communication happen in the GROUP ONLY, never DM/inbox.
+        if cmd in GROUP_ONLY_ESCROW_COMMANDS and int(chat_id) >= 0:
+            return {
+                "handled": True,
+                "ok": False,
+                "dm_blocked": True,
+                "reply": (
+                    "🚫 Escrow ডিল ও টাকা-পয়সার কোনো লেনদেন বটের ইনবক্স/DM-এ হয় না।\n"
+                    "সব ডিল, পেমেন্ট, TrxID ও কনফার্মেশন শুধুমাত্র টেলিগ্রাম গ্রুপেই হবে — অনুগ্রহ করে গ্রুপে গিয়ে কমান্ড ব্যবহার করুন।"
+                ),
+            }
+
         try:
             if cmd == "deal":
                 return await self._cmd_deal(chat_id, actor_id, actor_username, args, reply_to_user_id, reply_to_username)
+            if cmd == "trx":
+                return await self._cmd_trx(actor_id, args)
             if cmd == "warn":
                 return await self._cmd_warn(chat_id, actor_id, args, reply_to_user_id, reply_to_username)
             if cmd == "mute":
@@ -233,20 +250,64 @@ class EscrowSlashCommandRouter:
                 "reply": f"🚨 স্ক্যামার অ্যালার্ট! ডিল {res['deal']['id']} বাতিল করা হয়েছে। একজন পক্ষ Scammer Registry-তে আছে।",
             }
         deal = res["deal"]
+        adm = res.get("assigned_admin") or {}
         trust = res.get("party_trust") or {}
         s_trust = trust.get("seller") or {}
         a_trust = trust.get("assigned_admin") or {}
+        from escrow_service import format_user_mention
+
+        buyer_tag = format_user_mention(deal.get("buyer_id"), deal.get("buyer_username"))
+        seller_tag = format_user_mention(deal.get("seller_id"), deal.get("seller_username"))
+        admin_tag = format_user_mention(
+            deal.get("assigned_admin_id"), adm.get("username"), adm.get("display_name")
+        )
         return {
             "handled": True,
             "ok": True,
             "result": res,
+            "group_offer_deal_id": deal["id"],
             "reply": (
                 f"✅ নতুন Escrow ডিল তৈরি হয়েছে: {deal['id']}\n"
+                f"ক্রেতা: {buyer_tag} | বিক্রেতা: {seller_tag}\n"
                 f"আইটেম: {deal['item_description']}\n"
                 f"মূল্য: {deal['amount']}৳ | ফি: {deal['fee_amount']}৳ (ফি দেবে: {deal['fee_payer']})\n"
                 f"ক্রেতা পাঠাবে: {deal['buyer_total_payable']}৳ | বিক্রেতা পাবে: {deal['seller_payout']}৳\n"
                 f"সেলার ট্রাস্ট: {s_trust.get('trust_score', 50)}/100 (★{s_trust.get('avg_rating', 0)})\n"
-                f"এডমিন: {deal['assigned_admin_id']} (ট্রাস্ট {a_trust.get('trust_score', 50)}/100) — ৫ মিনিটের মধ্যে Accept করতে হবে।"
+                f"নির্ধারিত এডমিন: {admin_tag} (ট্রাস্ট {a_trust.get('trust_score', 50)}/100) — ৫ মিনিটের মধ্যে গ্রুপেই Accept করুন।"
+            ),
+        }
+
+    async def _cmd_trx(self, actor_id: int, args: str) -> dict[str, Any]:
+        """Group-only TrxID submission: /trx <NP-XXXX> <bkash|nagad> <TrxID>"""
+        p = args.split()
+        if len(p) < 3:
+            raise EscrowValidationError("ব্যবহার: `/trx <NP-XXXX> <bkash|nagad> <TrxID>`")
+        deal_id, method, trx_id = p[0].upper(), p[1].lower(), p[2]
+        res = await self.esc.submit_buyer_payment(
+            deal_id=deal_id,
+            buyer_id=actor_id,
+            payment_method=method,
+            trx_id=trx_id,
+        )
+        deal = res["deal"]
+        adm = await self.esc.store.get_escrow_admin(int(deal["assigned_admin_id"])) if deal.get("assigned_admin_id") else None
+        from escrow_service import format_user_mention
+
+        admin_tag = format_user_mention(
+            deal.get("assigned_admin_id"),
+            adm.get("username") if adm else None,
+            adm.get("display_name") if adm else None,
+        )
+        return {
+            "handled": True,
+            "ok": True,
+            "result": res,
+            "group_pay_deal_id": deal["id"],
+            "reply": (
+                f"🧾 TrxID জমা হয়েছে — ডিল {deal['id']}\n"
+                f"মাধ্যম: {method.upper()} | TrxID: `{deal.get('payment_trx_id')}`\n"
+                f"প্রত্যাশিত টাকা: {deal.get('buyer_total_payable') or deal.get('amount')}৳\n"
+                f"এডমিন {admin_tag}: টাকা যাচাই করে নিচের বোতামে Approve / Reject চাপুন।"
             ),
         }
 

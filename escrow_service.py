@@ -221,6 +221,33 @@ def normalize_bd_wallet(raw: str | None) -> str | None:
     return m.group(1)
 
 
+def mask_bd_wallet(raw: str | None) -> str | None:
+    """Mask a BD mobile wallet number for public group display, showing ONLY the last 3 digits (e.g. ********111)."""
+    if raw is None or not str(raw).strip():
+        return None
+    digits = re.sub(r"\D+", "", str(raw).strip())
+    if len(digits) <= 3:
+        return "*" * len(digits)
+    return ("*" * (len(digits) - 3)) + digits[-3:]
+
+
+def format_user_mention(
+    user_id: int | None,
+    username: str | None = None,
+    display_name: str | None = None,
+) -> str:
+    """Format a safe group mention/tag for buyer, seller, or admin."""
+    uname = str(username or "").strip().lstrip("@")
+    if uname:
+        return f"@{uname}"
+    name = str(display_name or "").strip()
+    if name and user_id is not None:
+        return f"{name} (ID: {int(user_id)})"
+    if user_id is not None:
+        return f"User {int(user_id)}"
+    return "Unknown"
+
+
 def normalize_trx_id(raw: str | None) -> str:
     """Normalize and validate a bKash/Nagad Transaction ID."""
     cleaned = re.sub(r"\s+", "", str(raw or "").strip()).upper()
@@ -524,6 +551,10 @@ class EscrowService:
         3. Selects online admin (manual pick OR round-robin) and transitions created -> admin_assigned with 5m timeout.
         4. Attaches party_trust (trust score + past ratings) so both parties see reputation up front.
         """
+        if group_chat_id is None or int(group_chat_id) >= 0:
+            raise EscrowValidationError(
+                "Escrow deals happen in the Telegram group ONLY — cannot create a deal in bot DM/inbox. Please go to the group."
+            )
         if int(buyer_id) == int(seller_id):
             raise EscrowValidationError("Buyer and seller cannot be the same user.")
         amt = _money(amount)
@@ -696,14 +727,32 @@ class EscrowService:
             raise EscrowPermissionError("Only the currently assigned admin can respond to this deal offer.")
 
         adm = await self.store.get_escrow_admin(admin_id)
+        gid = int(deal["group_chat_id"]) if deal.get("group_chat_id") is not None else None
         if accept:
             self._assert_transition(deal["status"], "awaiting_payment")
+            show_full = False
+            if gid is not None and hasattr(self.store, "get_group_settings"):
+                try:
+                    gs = await self.store.get_group_settings(gid)
+                    show_full = bool((gs or {}).get("show_full_wallet_in_group", False))
+                except Exception:
+                    show_full = False
+
             wallets = {
                 "bkash": adm.get("bkash_number") if adm else None,
                 "nagad": adm.get("nagad_number") if adm else None,
             }
+            bkash_disp = wallets["bkash"] if show_full else mask_bd_wallet(wallets["bkash"])
+            nagad_disp = wallets["nagad"] if show_full else mask_bd_wallet(wallets["nagad"])
             wallet_summary = " / ".join(
-                f"{k.upper()}: {v}" for k, v in wallets.items() if v
+                f"{k.upper()}: {v}"
+                for k, v in (("bkash", bkash_disp), ("nagad", nagad_disp))
+                if v
+            )
+            admin_name = (
+                (adm.get("display_name") or adm.get("username") or str(admin_id))
+                if adm
+                else str(admin_id)
             )
             updated = await self.store.update_deal(
                 deal_id,
@@ -719,15 +768,20 @@ class EscrowService:
                 action="admin_accept_deal",
                 entity_type="deal",
                 entity_id=deal_id,
-                details={"wallet_shown": wallet_summary},
+                details={"wallet_shown": wallet_summary, "wallet_masked": not show_full, "group_chat_id": gid},
             )
             payable = float(deal.get("buyer_total_payable") or deal["amount"])
             return {
                 "ok": True,
                 "action": "accepted",
                 "deal": updated,
+                "notify_group_chat_id": gid,
                 "payment_instructions": {
                     "deal_id": deal["id"],
+                    "group_chat_id": gid,
+                    "admin_id": int(admin_id),
+                    "admin_name": admin_name,
+                    "admin_username": adm.get("username") if adm else None,
                     "amount": float(deal["amount"]),
                     "fee_amount": float(deal.get("fee_amount") or 0),
                     "fee_payer": deal.get("fee_payer") or "seller",
@@ -735,8 +789,11 @@ class EscrowService:
                     "seller_payout": float(deal.get("seller_payout") or deal["amount"]),
                     "bkash_number": wallets["bkash"],
                     "nagad_number": wallets["nagad"],
+                    "bkash_display": bkash_disp,
+                    "nagad_display": nagad_disp,
+                    "wallet_masked": not show_full,
                     "reference": deal["id"],
-                    "warning": "Send ONLY to this assigned admin's wallet and put the Deal ID in Reference. Screenshots are NOT accepted; submit your exact TrxID.",
+                    "warning": "Send ONLY to this assigned admin's wallet and put the Deal ID in Reference. Post your exact TrxID in this group (no screenshots, NEVER share PIN/password/OTP).",
                 },
             }
 

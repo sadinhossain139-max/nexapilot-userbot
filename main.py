@@ -376,6 +376,7 @@ async def lifespan(_app: FastAPI):
     configure_escrow_runtime(
         escrow_service=escrow_service,
         moderation_service=moderation_service,
+        bot=nexapilot_bot,
     )
 
     if escrow_service is not None and moderation_service is not None:

@@ -16,12 +16,32 @@ router = APIRouter(prefix="/api/webapp/escrow", tags=["NexaPilot Escrow & Modera
 _escrow_runtime: dict[str, Any] = {
     "escrow_service": None,
     "moderation_service": None,
+    "bot": None,
 }
 
 
-def configure_escrow_runtime(*, escrow_service: Any, moderation_service: Any) -> None:
+def configure_escrow_runtime(*, escrow_service: Any, moderation_service: Any, bot: Any = None) -> None:
     _escrow_runtime["escrow_service"] = escrow_service
     _escrow_runtime["moderation_service"] = moderation_service
+    _escrow_runtime["bot"] = bot
+
+
+async def _mirror_action_to_group(
+    deal: dict[str, Any] | None,
+    title: str,
+    lines: list[str],
+    *,
+    icon: str = "payment",
+) -> None:
+    """Mirror any Mini App escrow action directly into the deal's Telegram group (no silent side channel)."""
+    bot = _escrow_runtime.get("bot")
+    if bot is None or not isinstance(deal, dict):
+        return
+    if hasattr(bot, "post_escrow_group_event"):
+        try:
+            await bot.post_escrow_group_event(deal, title, lines, icon=icon)
+        except Exception as exc:
+            logger.debug("Mirroring escrow action to group skipped: %s", exc)
 
 
 def _get_services() -> tuple[Any, Any]:
@@ -239,7 +259,7 @@ async def api_create_deal(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.create_deal(
+        res = await esc.create_deal(
             group_chat_id=payload.group_chat_id,
             buyer_id=user["owner_user_id"],
             buyer_username=user.get("username"),
@@ -253,6 +273,18 @@ async def api_create_deal(
             buyer_wallet=payload.buyer_wallet,
             seller_wallet=payload.seller_wallet,
         )
+        deal = res.get("deal")
+        if res.get("ok") and deal:
+            await _mirror_action_to_group(
+                deal,
+                f"New Escrow Deal — {deal['id']}",
+                [
+                    f"Item: {deal.get('item_description')} | Amount: ৳{deal.get('amount')} | Fee: ৳{deal.get('fee_amount')} ({deal.get('fee_payer', 'seller')})",
+                    f"Assigned Admin ID: {deal.get('assigned_admin_id')} (via Mini App)",
+                ],
+                icon="payment",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -265,9 +297,29 @@ async def api_respond_offer(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.respond_to_deal_offer(
+        res = await esc.respond_to_deal_offer(
             deal_id=deal_id, admin_id=user["owner_user_id"], accept=accept
         )
+        deal = res.get("deal")
+        if accept and res.get("payment_instructions"):
+            pi = res["payment_instructions"]
+            lines = [
+                f"Admin {pi.get('admin_name')} accepted deal {deal_id} (via Mini App).",
+                f"Payable: ৳{pi.get('buyer_total_payable')} | Ref: {deal_id}",
+            ]
+            if pi.get("bkash_display"):
+                lines.append(f"bKash: {pi['bkash_display']}")
+            if pi.get("nagad_display"):
+                lines.append(f"Nagad: {pi['nagad_display']}")
+            await _mirror_action_to_group(deal, f"Payment Instructions — {deal_id}", lines, icon="payment")
+        elif not accept and deal:
+            await _mirror_action_to_group(
+                deal,
+                f"Deal Offer Updated — {deal_id}",
+                [f"Action: {res.get('action')} | New Admin ID: {deal.get('assigned_admin_id') or 'None'}"],
+                icon="warn",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -280,13 +332,25 @@ async def api_submit_payment(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.submit_buyer_payment(
+        res = await esc.submit_buyer_payment(
             deal_id=deal_id,
             buyer_id=user["owner_user_id"],
             payment_method=payload.payment_method,
             trx_id=payload.trx_id,
             has_screenshot_only=payload.has_screenshot_only,
         )
+        deal = res.get("deal")
+        if deal:
+            await _mirror_action_to_group(
+                deal,
+                f"Payment TrxID Submitted — {deal['id']}",
+                [
+                    f"Method: {str(deal.get('payment_method') or '').upper()} | TrxID: {deal.get('payment_trx_id')}",
+                    f"Assigned Admin ID: {deal.get('assigned_admin_id')} — please verify and Approve/Reject in group.",
+                ],
+                icon="payment",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -299,7 +363,7 @@ async def api_review_payment(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.admin_review_payment(
+        res = await esc.admin_review_payment(
             deal_id=deal_id,
             admin_id=user["owner_user_id"],
             approve=payload.approve,
@@ -307,6 +371,19 @@ async def api_review_payment(
             received_amount=payload.received_amount,
             confirm_overpayment=payload.confirm_overpayment,
         )
+        deal = res.get("deal")
+        if deal:
+            action = res.get("action")
+            await _mirror_action_to_group(
+                deal,
+                f"Payment {str(action or 'reviewed').upper()} — {deal['id']}",
+                [
+                    f"Status: {deal.get('status')} | TrxID: {deal.get('payment_trx_id') or '-'}",
+                    str(res.get("warning") or payload.reason or "Recorded via Mini App."),
+                ],
+                icon="ok" if res.get("ok") and payload.approve else "warn",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -318,7 +395,16 @@ async def api_mark_delivered(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.seller_mark_delivered(deal_id=deal_id, seller_id=user["owner_user_id"])
+        res = await esc.seller_mark_delivered(deal_id=deal_id, seller_id=user["owner_user_id"])
+        deal = res.get("deal")
+        if deal:
+            await _mirror_action_to_group(
+                deal,
+                f"Item Delivered — {deal['id']}",
+                [f"Seller marked item delivered (via Mini App). Buyer ID {deal.get('buyer_id')}: please Confirm or Dispute in group."],
+                icon="ok",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -330,7 +416,16 @@ async def api_confirm_delivery(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.buyer_confirm_delivery(deal_id=deal_id, buyer_id=user["owner_user_id"])
+        res = await esc.buyer_confirm_delivery(deal_id=deal_id, buyer_id=user["owner_user_id"])
+        deal = res.get("deal")
+        if deal:
+            await _mirror_action_to_group(
+                deal,
+                f"Delivery Confirmed — {deal['id']}",
+                [f"Buyer confirmed delivery (via Mini App). Admin ID {deal.get('assigned_admin_id')}: release ৳{res.get('seller_payout')} to seller."],
+                icon="ok",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -343,11 +438,23 @@ async def api_release_funds(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.admin_release_funds(
+        res = await esc.admin_release_funds(
             deal_id=deal_id,
             admin_id=user["owner_user_id"],
             release_trx_id=payload.release_trx_id,
         )
+        deal = res.get("deal")
+        if deal:
+            await _mirror_action_to_group(
+                deal,
+                f"Funds Released & Deal Completed — {deal['id']}",
+                [
+                    f"Seller Payout: ৳{deal.get('seller_payout')} | Release TrxID: {deal.get('release_trx_id')}",
+                    "Deal completed! Both parties can now submit ratings in group using `/rate`.",
+                ],
+                icon="ok",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -360,9 +467,18 @@ async def api_open_dispute(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.open_dispute(
+        res = await esc.open_dispute(
             deal_id=deal_id, actor_id=user["owner_user_id"], reason=payload.reason
         )
+        deal = res.get("deal")
+        if deal:
+            await _mirror_action_to_group(
+                deal,
+                f"DISPUTE OPENED — {deal['id']}",
+                [f"Opened by User {user['owner_user_id']} (via Mini App). Reason: {payload.reason}"],
+                icon="warn",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 
@@ -394,7 +510,7 @@ async def api_cast_dispute_vote(
 ) -> dict[str, Any]:
     esc, _ = _get_services()
     try:
-        return await esc.cast_dispute_vote(
+        res = await esc.cast_dispute_vote(
             deal_id=deal_id,
             voter_id=user["owner_user_id"],
             decision=payload.decision,
@@ -402,6 +518,20 @@ async def api_cast_dispute_vote(
             partial_buyer_amount=payload.partial_buyer_amount,
             partial_seller_amount=payload.partial_seller_amount,
         )
+        deal = res.get("deal")
+        if deal:
+            status_line = (
+                f"RESOLVED ({res.get('decision')}) by {res.get('voters')}"
+                if res.get("resolved")
+                else f"Vote recorded ({res.get('votes_for_decision')}/{res.get('votes_needed')})"
+            )
+            await _mirror_action_to_group(
+                deal,
+                f"Dispute Vote — {deal['id']}",
+                [status_line, f"Reason: {payload.reason}"],
+                icon="ok" if res.get("resolved") else "warn",
+            )
+        return res
     except Exception as exc:
         _raise_http(exc)
 

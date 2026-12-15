@@ -2227,6 +2227,21 @@ class NexaPilotBot:
             return
 
         owner_id = int(message.from_user.id)
+
+        # Owner Rule (2026-12-15): Refuse escrow deal/money commands in bot DM — group only!
+        if raw_text.startswith("/"):
+            cmd_head = raw_text.split(None, 1)[0].lstrip("/").split("@", 1)[0].lower()
+            if cmd_head in ("deal", "trx", "pay", "rate", "vote"):
+                r_dm = RichText()
+                r_dm.line("গ্রুপ-অনলি নিয়ম (Group-Only Escrow)", icon="warn")
+                r_dm.line("Escrow ডিল ও টাকা-পয়সার কোনো লেনদেন বটের ইনবক্স/DM-এ হয় না।")
+                r_dm.line("অনুগ্রহ করে টেলিগ্রাম গ্রুপে গিয়ে `/deal` ব্যবহার করুন।")
+                try:
+                    await self.send_ui(message.chat.id, r_dm)
+                except Exception:
+                    pass
+                return
+
         state = await self.cache.get_fsm(owner_id)
         if not state:
             return
@@ -3726,16 +3741,49 @@ class NexaPilotBot:
         except Exception as exc:
             logger.debug("Auto-unmute restrict_chat_member skipped (%s/%s): %s", group_chat_id, user_id, exc)
 
+    async def post_escrow_group_event(
+        self,
+        deal: dict[str, Any],
+        title: str,
+        lines: list[str],
+        *,
+        icon: str = "payment",
+        reply_markup: Any = None,
+    ) -> bool:
+        """
+        Owner Rule (2026-12-15): Post ALL escrow deal/money cards strictly into the deal's group_chat_id.
+        NEVER sends deal/money notifications to a private user DM (chat_id >= 0).
+        """
+        raw_gid = deal.get("group_chat_id")
+        if raw_gid is None or int(raw_gid) >= 0:
+            logger.warning("Refused to post escrow event outside a group (group_chat_id=%s)", raw_gid)
+            return False
+        r = RichText()
+        r.line(title, icon=icon)
+        for ln in lines:
+            if ln:
+                r.line(str(ln))
+        try:
+            await self.send_ui(int(raw_gid), r, reply_markup)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to post escrow group event to %s: %s", raw_gid, exc)
+            return False
+
     async def notify_escrow_offer_update(self, result: dict[str, Any]) -> None:
-        """Notify reassigned admin or buyer when an admin offer times out or is declined."""
+        """Post reassigned admin offer or expiry notice directly in the deal's Telegram group (NEVER DM)."""
+        from escrow_service import format_user_mention
+
         deal = result.get("deal") or {}
         did = deal.get("id", "")
+        buyer_tag = format_user_mention(deal.get("buyer_id"), deal.get("buyer_username"))
         if result.get("action") == "reassigned" and result.get("reassigned_admin"):
             new_adm = result["reassigned_admin"]
-            r = RichText()
-            r.line(f"New Escrow Deal Offer — {did}", icon="payment")
-            r.line(f"Item: {deal.get('item_description', '')}")
-            r.line(f"Amount: ৳{deal.get('amount')} | Fee: ৳{deal.get('fee_amount')}")
+            adm_tag = format_user_mention(
+                new_adm.get("telegram_user_id"),
+                new_adm.get("username"),
+                new_adm.get("display_name"),
+            )
             kb = InlineKeyboardMarkup(
                 [
                     [
@@ -3744,23 +3792,33 @@ class NexaPilotBot:
                     ]
                 ]
             )
-            try:
-                await self.send_ui(int(new_adm["telegram_user_id"]), r, kb)
-            except Exception:
-                pass
-        elif result.get("action") == "expired" and deal.get("buyer_id"):
-            r = RichText()
-            r.line(f"Deal {did} Expired", icon="warn")
-            r.line("No online escrow admin was available to accept in time. Please try again.")
-            try:
-                await self.send_ui(int(deal["buyer_id"]), r)
-            except Exception:
-                pass
+            await self.post_escrow_group_event(
+                deal,
+                f"Escrow Deal Offer Reassigned — {did}",
+                [
+                    f"নতুন নির্ধারিত এডমিন: {adm_tag} | ক্রেতা: {buyer_tag}",
+                    f"আইটেম: {deal.get('item_description', '')}",
+                    f"টাকা: ৳{deal.get('amount')} | ফি: ৳{deal.get('fee_amount')} | মোট দেয়: ৳{deal.get('buyer_total_payable') or deal.get('amount')}",
+                    "৫ মিনিটের মধ্যে এই গ্রুপেই Accept অথবা Decline চাপুন।",
+                ],
+                icon="payment",
+                reply_markup=kb,
+            )
+        elif result.get("action") == "expired":
+            await self.post_escrow_group_event(
+                deal,
+                f"Deal {did} Expired",
+                [
+                    f"ক্রেতা: {buyer_tag}",
+                    "সময়মতো কোনো অনলাইন এডমিন Accept করেননি। অনুগ্রহ করে গ্রুপে পুনরায় `/deal` দিন।",
+                ],
+                icon="warn",
+            )
 
     async def _handle_escrow_callback(self, cq: CallbackQuery, actor_id: int, data: str) -> None:
         if self.escrow_service is None:
             return
-        from escrow_service import EscrowPermissionError, EscrowValidationError
+        from escrow_service import EscrowPermissionError, EscrowValidationError, format_user_mention
 
         parts = data.split(":")
         # Patterns:
@@ -3776,29 +3834,32 @@ class NexaPilotBot:
                 res = await self.escrow_service.respond_to_deal_offer(
                     deal_id=deal_id, admin_id=actor_id, accept=accept
                 )
-                r = RichText()
+                deal = res["deal"]
+                buyer_tag = format_user_mention(deal.get("buyer_id"), deal.get("buyer_username"))
+                seller_tag = format_user_mention(deal.get("seller_id"), deal.get("seller_username"))
                 if accept:
                     pi = res["payment_instructions"]
-                    r.line(f"Deal {deal_id} Accepted", icon="ok")
-                    r.line("Buyer has been sent ONLY your wallet number and Deal ID reference.")
-                    await self.edit_ui(cq, r)
-                    r_buyer = RichText()
-                    r_buyer.line(f"Payment Instructions — Deal {deal_id}", icon="payment")
-                    r_buyer.line(f"Amount: ৳{pi['amount']}")
-                    if pi.get("bkash_number"):
-                        r_buyer.line(f"bKash: {pi['bkash_number']}")
-                    if pi.get("nagad_number"):
-                        r_buyer.line(f"Nagad: {pi['nagad_number']}")
-                    r_buyer.line(f"Reference (MUST WRITE): {deal_id}")
-                    r_buyer.line("Note: Screenshot is NOT accepted. Submit exact TrxID only.")
-                    try:
-                        await self.send_ui(int(res["deal"]["buyer_id"]), r_buyer)
-                    except Exception:
-                        pass
+                    adm_tag = format_user_mention(pi.get("admin_id"), pi.get("admin_username"), pi.get("admin_name"))
+                    lines = [
+                        f"এডমিন {adm_tag} ডিলটি Accept করেছেন।",
+                        f"ক্রেতা: {buyer_tag} | বিক্রেতা: {seller_tag}",
+                        f"মোট পাঠাতে হবে: ৳{pi['buyer_total_payable']} (ডিল: ৳{pi['amount']} + ফি: ৳{pi['fee_amount']} [{pi['fee_payer']}])",
+                        f"এডমিনের নাম: {pi['admin_name']}",
+                    ]
+                    if pi.get("bkash_display"):
+                        lines.append(f"bKash: {pi['bkash_display']}")
+                    if pi.get("nagad_display"):
+                        lines.append(f"Nagad: {pi['nagad_display']}")
+                    lines.append(f"Reference (অবশ্যই লিখুন): {deal_id}")
+                    lines.append(
+                        f"টাকা পাঠিয়ে এই গ্রুপেই `/trx {deal_id} bkash <TrxID>` দিন (স্ক্রিনশট নয়, PIN/OTP কখনো দেবেন না)।"
+                    )
+                    await self.edit_ui(cq, RichText().line(f"Deal {deal_id} Accepted by {adm_tag}", icon="ok"))
+                    await self.post_escrow_group_event(deal, f"Payment Instructions — Deal {deal_id}", lines, icon="payment")
                 else:
-                    r.line(f"Deal {deal_id} Declined", icon="warn")
-                    r.line("Automatically reassigned to the next available online admin.")
-                    await self.edit_ui(cq, r)
+                    await self.edit_ui(
+                        cq, RichText().line(f"Deal {deal_id} Declined — reassigning in group...", icon="warn")
+                    )
                     await self.notify_escrow_offer_update(res)
                 return
 
@@ -3808,82 +3869,104 @@ class NexaPilotBot:
                 res = await self.escrow_service.admin_review_payment(
                     deal_id=deal_id, admin_id=actor_id, approve=approve
                 )
-                r = RichText()
-                if approve:
-                    r.line(f"Payment Approved — {deal_id}", icon="ok")
-                    r.line("Seller has been notified to deliver the item, and buyer received Confirm/Dispute buttons.")
-                    await self.edit_ui(cq, r)
-                    # Notify Seller ("পণ্য দিন")
-                    r_sel = RichText()
-                    r_sel.line(f"Admin Payment Approved — {deal_id}", icon="ok")
-                    r_sel.line("টাকা admin-এর হাতে জমা হয়েছে। এখন ক্রেতাকে পণ্য দিন এবং নিচের বোতামে চাপুন।")
-                    sel_kb = InlineKeyboardMarkup(
-                        [[make_button("পণ্য দিয়েছি (Mark Delivered)", f"np:esc:deliver:{deal_id}", "approve", style="success")]]
-                    )
-                    # Notify Buyer (Confirm / Dispute)
-                    r_buy = RichText()
-                    r_buy.line(f"Payment Verified — {deal_id}", icon="ok")
-                    r_buy.line("পণ্য বুঝে পাওয়ার পর Confirm চাপুন, অথবা সমস্যা হলে Dispute করুন।")
-                    buy_kb = InlineKeyboardMarkup(
+                deal = res["deal"]
+                buyer_tag = format_user_mention(deal.get("buyer_id"), deal.get("buyer_username"))
+                seller_tag = format_user_mention(deal.get("seller_id"), deal.get("seller_username"))
+                if approve and res.get("ok"):
+                    await self.edit_ui(cq, RichText().line(f"Payment Approved — {deal_id}", icon="ok"))
+                    group_kb = InlineKeyboardMarkup(
                         [
+                            [make_button("পণ্য দিয়েছি (Seller Only)", f"np:esc:deliver:{deal_id}", "approve", style="success")],
                             [
-                                make_button("Confirm — পণ্য পেয়েছি", f"np:esc:confirm:{deal_id}", "approve", style="success"),
+                                make_button("Confirm — পণ্য পেয়েছি (Buyer)", f"np:esc:confirm:{deal_id}", "approve", style="success"),
                                 make_button("Dispute", f"np:esc:dispute:{deal_id}", "reject", style="danger"),
-                            ]
+                            ],
                         ]
                     )
+                    await self.post_escrow_group_event(
+                        deal,
+                        f"Payment Approved — Deal {deal_id}",
+                        [
+                            f"টাকা এডমিনের হাতে জমা হয়েছে (TrxID: {deal.get('payment_trx_id') or '-'})।",
+                            f"বিক্রেতা {seller_tag}: ক্রেতাকে পণ্য দিন এবং নিচে 'পণ্য দিয়েছি' চাপুন।",
+                            f"ক্রেতা {buyer_tag}: পণ্য বুঝে পাওয়ার পর 'Confirm' চাপুন, অথবা সমস্যা হলে 'Dispute' করুন।",
+                        ],
+                        icon="ok",
+                        reply_markup=group_kb,
+                    )
+                elif approve and not res.get("ok"):
+                    # Partial / overpayment mismatch warning posted in group
+                    await self.post_escrow_group_event(
+                        deal,
+                        f"Payment Amount Mismatch — Deal {deal_id}",
+                        [f"ক্রেতা {buyer_tag}: {res.get('warning', 'Amount mismatch detected.')}"],
+                        icon="warn",
+                    )
                     try:
-                        await self.send_ui(res["notify_seller_id"], r_sel, sel_kb)
-                        await self.send_ui(res["notify_buyer_id"], r_buy, buy_kb)
+                        await cq.answer(str(res.get("warning") or "Amount mismatch")[:190], show_alert=True)
                     except Exception:
                         pass
                 else:
-                    r.line(f"Payment Rejected — {deal_id}", icon="warn")
-                    r.line("Buyer has been notified to submit a valid TrxID.")
-                    await self.edit_ui(cq, r)
-                    try:
-                        await self.send_ui(
-                            res["notify_buyer_id"],
-                            RichText().line(f"Deal {deal_id}: Admin rejected your TrxID. Please check and submit a valid TrxID.", icon="warn"),
-                        )
-                    except Exception:
-                        pass
+                    await self.edit_ui(cq, RichText().line(f"Payment Rejected — {deal_id}", icon="warn"))
+                    await self.post_escrow_group_event(
+                        deal,
+                        f"Payment Rejected — Deal {deal_id}",
+                        [
+                            f"ক্রেতা {buyer_tag}: এডমিন আপনার TrxID রিজেক্ট করেছেন।",
+                            f"সঠিক TrxID যাচাই করে এই গ্রুপেই `/trx {deal_id} bkash <TrxID>` দিন।",
+                        ],
+                        icon="warn",
+                    )
                 return
 
             if len(parts) >= 4 and parts[2] == "deliver":
                 deal_id = parts[3]
                 res = await self.escrow_service.seller_mark_delivered(deal_id=deal_id, seller_id=actor_id)
+                deal = res["deal"]
+                buyer_tag = format_user_mention(deal.get("buyer_id"), deal.get("buyer_username"))
+                seller_tag = format_user_mention(deal.get("seller_id"), deal.get("seller_username"))
                 await self.edit_ui(cq, RichText().line(f"Deal {deal_id} marked as Delivered.", icon="ok"))
-                try:
-                    await self.send_ui(
-                        res["notify_buyer_id"],
-                        RichText().line(f"Deal {deal_id}: Seller marked item delivered. Please Confirm or Dispute.", icon="ok"),
-                        InlineKeyboardMarkup(
-                            [
-                                [
-                                    make_button("Confirm — পণ্য পেয়েছি", f"np:esc:confirm:{deal_id}", "approve", style="success"),
-                                    make_button("Dispute", f"np:esc:dispute:{deal_id}", "reject", style="danger"),
-                                ]
-                            ]
-                        ),
-                    )
-                except Exception:
-                    pass
+                buy_kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            make_button("Confirm — পণ্য পেয়েছি (Buyer)", f"np:esc:confirm:{deal_id}", "approve", style="success"),
+                            make_button("Dispute", f"np:esc:dispute:{deal_id}", "reject", style="danger"),
+                        ]
+                    ]
+                )
+                await self.post_escrow_group_event(
+                    deal,
+                    f"Item Delivered — Deal {deal_id}",
+                    [
+                        f"বিক্রেতা {seller_tag} পণ্য ডেলিভারি মার্ক করেছেন।",
+                        f"ক্রেতা {buyer_tag}: পণ্য বুঝে পেলে Confirm চাপুন, সমস্যা হলে Dispute করুন।",
+                    ],
+                    icon="ok",
+                    reply_markup=buy_kb,
+                )
                 return
 
             if len(parts) >= 4 and parts[2] == "confirm":
                 deal_id = parts[3]
                 res = await self.escrow_service.buyer_confirm_delivery(deal_id=deal_id, buyer_id=actor_id)
-                await self.edit_ui(cq, RichText().line(f"Deal {deal_id} Confirmed! Admin notified to release funds.", icon="ok"))
-                try:
-                    await self.send_ui(
-                        res["notify_admin_id"],
-                        RichText()
-                        .line(f"Release Funds — Deal {deal_id}", icon="payment")
-                        .line(f"Buyer confirmed delivery! Please send ৳{res['seller_payout']} to the seller and submit the release TrxID to complete."),
-                    )
-                except Exception:
-                    pass
+                deal = res["deal"]
+                adm = await self.escrow_service.store.get_escrow_admin(int(deal["assigned_admin_id"])) if deal.get("assigned_admin_id") else None
+                adm_tag = format_user_mention(
+                    deal.get("assigned_admin_id"),
+                    adm.get("username") if adm else None,
+                    adm.get("display_name") if adm else None,
+                )
+                seller_tag = format_user_mention(deal.get("seller_id"), deal.get("seller_username"))
+                await self.edit_ui(cq, RichText().line(f"Deal {deal_id} Confirmed by Buyer!", icon="ok"))
+                await self.post_escrow_group_event(
+                    deal,
+                    f"Delivery Confirmed — Release Funds ({deal_id})",
+                    [
+                        f"ক্রেতা পণ্য বুঝে পাওয়া কনফার্ম করেছেন!",
+                        f"এডমিন {adm_tag}: বিক্রেতা {seller_tag}-কে ৳{res['seller_payout']} পাঠিয়ে Release TrxID সাবমিট করুন।",
+                    ],
+                    icon="payment",
+                )
                 return
 
             if len(parts) >= 4 and parts[2] == "dispute":
@@ -3891,16 +3974,23 @@ class NexaPilotBot:
                 res = await self.escrow_service.open_dispute(
                     deal_id=deal_id, actor_id=actor_id, reason="Dispute button clicked by participant"
                 )
-                await self.edit_ui(cq, RichText().line(f"Dispute opened for Deal {deal_id}. Admin & Owner notified.", icon="warn"))
-                aid = res["deal"].get("assigned_admin_id")
-                if aid:
-                    try:
-                        await self.send_ui(
-                            int(aid),
-                            RichText().line(f"DISPUTE OPENED — Deal {deal_id} by user {actor_id}.", icon="warn"),
-                        )
-                    except Exception:
-                        pass
+                deal = res["deal"]
+                adm = await self.escrow_service.store.get_escrow_admin(int(deal["assigned_admin_id"])) if deal.get("assigned_admin_id") else None
+                adm_tag = format_user_mention(
+                    deal.get("assigned_admin_id"),
+                    adm.get("username") if adm else None,
+                    adm.get("display_name") if adm else None,
+                )
+                await self.edit_ui(cq, RichText().line(f"Dispute Opened — Deal {deal_id}", icon="warn"))
+                await self.post_escrow_group_event(
+                    deal,
+                    f"DISPUTE OPENED — Deal {deal_id}",
+                    [
+                        f"Dispute খুলেছেন: User {actor_id} | হোল্ডিং এডমিন: {adm_tag}",
+                        "নিয়ম: টাকা ধরে রাখা এডমিন একা সিদ্ধান্ত নিতে পারবেন না। Owner অথবা অন্য ২ জন এডমিন `/vote` দিয়ে সিদ্ধান্ত দেবেন।",
+                    ],
+                    icon="warn",
+                )
                 return
 
             if len(parts) >= 5 and parts[2] == "wallet":
@@ -3918,7 +4008,11 @@ class NexaPilotBot:
                 )
                 return
         except (EscrowPermissionError, EscrowValidationError) as exc:
-            await self.edit_ui(cq, RichText().line(str(exc), icon="err"))
+            # Polite refusal via callback alert — NEVER overwrite the group deal card or mutate state!
+            try:
+                await cq.answer(f"🚫 {exc}"[:195], show_alert=True)
+            except Exception:
+                pass
 
     async def _handle_group_moderation_message(self, message: BotMessage) -> None:
         """
@@ -4002,8 +4096,29 @@ class NexaPilotBot:
                 except Exception as exc:
                     logger.debug("Telegram action %s failed: %s", tg_act, exc)
                 if res.get("reply"):
+                    kb = None
+                    if res.get("group_offer_deal_id"):
+                        did = str(res["group_offer_deal_id"])
+                        kb = InlineKeyboardMarkup(
+                            [
+                                [
+                                    make_button("Accept Deal (Admin)", f"np:esc:offer:accept:{did}", "approve", style="success"),
+                                    make_button("Decline", f"np:esc:offer:decline:{did}", "reject", style="danger"),
+                                ]
+                            ]
+                        )
+                    elif res.get("group_pay_deal_id"):
+                        did = str(res["group_pay_deal_id"])
+                        kb = InlineKeyboardMarkup(
+                            [
+                                [
+                                    make_button("Approve Payment (Admin)", f"np:esc:pay:approve:{did}", "approve", style="success"),
+                                    make_button("Reject TrxID", f"np:esc:pay:reject:{did}", "reject", style="danger"),
+                                ]
+                            ]
+                        )
                     try:
-                        await self.send_ui(gid, RichText().line(str(res["reply"])))
+                        await self.send_ui(gid, RichText().line(str(res["reply"])), kb)
                     except Exception:
                         pass
                 return
@@ -4137,18 +4252,8 @@ class NexaPilotBot:
                         recent_messages=recent,
                     )
                     if decision.should_reply and decision.reply_text:
+                        # Group-only rule: all deal/payment prompts & admin tags stay inside the group (never DM)
                         await self.send_ui(gid, RichText().line(decision.reply_text))
-                        if decision.notify_admin_id:
-                            try:
-                                await self.send_ui(
-                                    int(decision.notify_admin_id),
-                                    RichText().line(
-                                        f"🔔 ডিল {decision.deal_id}: ক্রেতা পেমেন্ট চেক করতে বলেছে। TrxID যাচাই করে নিজে Approve করুন।",
-                                        icon="info",
-                                    ),
-                                )
-                            except Exception:
-                                pass
                         recent.append(txt[:200])
                         if len(recent) > 10:
                             del recent[:-10]

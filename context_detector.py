@@ -176,15 +176,16 @@ class ContextAwareDetector:
                     action="payment_check_request",
                     intent="payment_check_request",
                     confidence=0.95,
-                    reason=f"Active awaiting_payment buyer sent payment check cue for deal {did}; requesting TrxID and alerting admin (no auto-approve).",
+                    reason=f"Active awaiting_payment buyer sent payment check cue for deal {did}; requesting TrxID in group and tagging admin (no DM, no auto-approve).",
                     reply_text=(
-                        f"💳 ডিল {did} ({payable:.2f} টাকা): পেমেন্ট ভেরিফাই করতে অনুগ্রহ করে সঠিক TrxID পাঠান "
-                        f"(স্ক্রিনশট গ্রহণযোগ্য নয়)। নির্ধারিত এডমিনকে নোটিফাই করা হয়েছে — এডমিন নিজে Approve করবেন।"
+                        f"💳 ডিল {did} ({payable:.2f} টাকা): পেমেন্ট ভেরিফাই করতে এই গ্রুপেই `/trx {did} bkash <TrxID>` "
+                        f"লিখে সঠিক TrxID দিন (স্ক্রিনশট গ্রহণযোগ্য নয়, PIN/OTP কখনো দেবেন না)। "
+                        f"এডমিন (ID: {aid or 'Assigned'}) গ্রুপেই যাচাই করে Approve করবেন।"
                     ),
                     notify_admin_id=aid,
                     deal_id=did,
                     auto_approve=False,
-                    meta={"deal_status": deal.get("status")},
+                    meta={"deal_status": deal.get("status"), "group_only": True},
                 )
                 await self._log_auto_reply(
                     group_chat_id=group_chat_id,
@@ -249,10 +250,11 @@ class ContextAwareDetector:
                     action="inbox_deal_warning",
                     intent="inbox_deal_warning",
                     confidence=0.91,
-                    reason="Non-admin proposed moving a deal/trade into private inbox/DM.",
+                    reason="Non-admin proposed moving a deal/trade into private inbox/DM (violates group-only rule).",
                     reply_text=(
-                        "⚠️ নিরাপত্তা সতর্কতা: ইনবক্স/DM-এ সরাসরি ডিল করলে স্ক্যামের ঝুঁকি থাকে। "
-                        "নিরাপদ লেনদেনের জন্য গ্রুপেই `/deal` দিয়ে ভেরিফাইড এডমিনের মাধ্যমে Escrow ডিল করুন।"
+                        "⚠️ গ্রুপ-অনলি নিয়ম: সব Escrow ডিল ও টাকা-পয়সার কথা শুধুমাত্র এই গ্রুপেই হবে। "
+                        "বট বা কারো ইনবক্স/DM-এ ডিল করলে কর্তৃপক্ষ কোনোভাবেই দায়ী থাকবে না। "
+                        "নিরাপদ লেনদেনের জন্য গ্রুপেই `/deal` ব্যবহার করুন।"
                     ),
                 )
                 await self._log_auto_reply(

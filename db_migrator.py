@@ -36,6 +36,7 @@ LEGACY_MIGRATION_ORDER: tuple[str, ...] = (
     "agent_jobs.sql",
     "escrow_phase1.sql",
     "escrow_phase2.sql",
+    "escrow_group_only.sql",
 )
 
 SCHEMA_MIGRATIONS_DDL = """
