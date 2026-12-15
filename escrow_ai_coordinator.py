@@ -343,6 +343,15 @@ def detect_deal_intent(ctx: GroupMessageContext) -> IntentAnalysis:
         and ctx.reply_to_text
         and (_SALE_POST_RE.search(ctx.reply_to_text) or _extract_amount(ctx.reply_to_text) or _extract_foreign_currency(ctx.reply_to_text))
     )
+    recent_has_sale = any(
+        (m.get("user_id") != ctx.sender_id)
+        and (
+            _SALE_POST_RE.search(str(m.get("text") or ""))
+            or _extract_amount(str(m.get("text") or "")) is not None
+            or _extract_foreign_currency(str(m.get("text") or "")) is not None
+        )
+        for m in (ctx.recent_messages or [])[-6:]
+    )
 
     confidence = 0.0
     reasons: list[str] = []
@@ -352,6 +361,12 @@ def detect_deal_intent(ctx: GroupMessageContext) -> IntentAnalysis:
     elif buy_cue and (has_reply_context or seller_mentions or amount is not None or foreign is not None):
         confidence += 0.72
         reasons.append("buy_intent_with_context")
+    elif buy_cue and recent_has_sale:
+        confidence += 0.74
+        reasons.append("buy_intent_with_recent_sale")
+    elif buy_cue:
+        confidence += 0.71
+        reasons.append("standalone_buy_intent")
     else:
         return IntentAnalysis(False, 0.20, "No clear conversational deal intent (avoiding keyword-only trigger)")
 
@@ -724,8 +739,15 @@ class EscrowAICoordinator:
         draft.foreign_currency = None
         self._save_draft(draft)
 
-        buyer_tag = format_user_mention(draft.buyer_id, draft.buyer_username, draft.buyer_display_name)
-        seller_tag = format_user_mention(draft.seller_id, draft.seller_username, draft.seller_display_name)
+        def _party_label(uid: int | None, uname: str | None, dname: str | None) -> str:
+            u = str(uname or "").strip().lstrip("@")
+            d = str(dname or "").strip()
+            if d and u and d.lower() != u.lower():
+                return f"{d} (@{u})"
+            return format_user_mention(uid, uname, dname)
+
+        buyer_tag = _party_label(draft.buyer_id, draft.buyer_username, draft.buyer_display_name)
+        seller_tag = _party_label(draft.seller_id, draft.seller_username, draft.seller_display_name)
         fee_payer_bn = {"buyer": "ক্রেতা", "seller": "বিক্রেতা", "split": "দুজন ভাগাভাগি"}[breakdown["fee_payer"]]
         amt_str = f"{breakdown['amount']:.0f}" if breakdown["amount"].is_integer() else f"{breakdown['amount']:.2f}"
         fee_str = f"{breakdown['fee_amount']:.0f}" if breakdown["fee_amount"].is_integer() else f"{breakdown['fee_amount']:.2f}"
@@ -786,14 +808,34 @@ class EscrowAICoordinator:
     ) -> dict[str, Any] | None:
         """
         Process a follow-up answer for an active clarifying draft or awaiting-confirm proposal.
-        NEVER goes silent on any plausible answer from proposer, buyer, or seller!
+        NEVER swallows greetings, identity questions, rules/fee/admin questions, or unrelated chatter!
+        NEVER goes silent on any plausible item/price/seller answer from proposer, buyer, or seller!
         """
         assert ctx.sender_id is not None
         sid = int(ctx.sender_id)
+        raw_txt = str(ctx.text or "").strip()
+        low_txt = raw_txt.lower()
+
+        # Never intercept greetings, identity questions, rules/fee/admin/moderation queries!
+        _NON_DRAFT_INTENT_RE = re.compile(
+            r"(?:^(?:hi|hey|hello|helo|salam|assalamu\s*alaikum|good\s*(?:morning|evening|night)|হাই|হ্যালো|সালাম)[!.,?\s]*$|"
+            r"\b(?:tumi\s+ke|tomar\s+nam|who\s+are\s+you|what\s+is\s+your\s+name|rules?|fee\s+koto|owner\s+ke|"
+            r"admin\s+kara|admin\s+list|tumi\s+ki\s+admin|ami\s+ki\s+admin|ban\s+maro|kick\s+koro|mute\s+dao|"
+            r"warning\s+dao|mone\s+rakho)\b|"
+            r"তুমি\s*কে|তোমার\s*নাম|নিয়ম|ফি\s*কত|মালিক\s*কে|এডমিন\s*কারা)",
+            re.IGNORECASE,
+        )
+        if _NON_DRAFT_INTENT_RE.search(raw_txt):
+            return None
+
         parsed = parse_clarifying_answer(
-            ctx.text,
+            raw_txt,
             allow_bare_number=any(d.status == "clarifying" and d.amount is None for d in drafts),
         )
+        # If addressed to Nexa/bot and NOT a plausible item/price/seller answer, let group agent handle it!
+        if not parsed.is_plausible and re.search(r"(?:^|\s)(?:nexa|nexapilot|agent|@nexapilotappbot|নেক্সা)\b", low_txt):
+            return None
+
         # If not plausible AND not replying to the bot's question, let normal flow handle it (not a clarifying answer)
         if not parsed.is_plausible and not ctx.reply_to_is_bot:
             await self._audit_reason(
