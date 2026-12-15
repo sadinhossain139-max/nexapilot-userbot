@@ -33,6 +33,15 @@ GROUP_AGENT_REQUIRED_TABLES: tuple[str, ...] = (
     "group_agent_rule_versions",
 )
 
+# Required Group Onboarding, Plans & Control Panel tables
+GROUP_PANEL_REQUIRED_TABLES: tuple[str, ...] = (
+    "group_plan_catalogue",
+    "group_subscriptions",
+    "group_billing_payments",
+    "group_onboarding_states",
+    "group_panel_permissions",
+)
+
 # Deterministic order for existing migrations (respects FK/ALTER TABLE dependencies)
 LEGACY_MIGRATION_ORDER: tuple[str, ...] = (
     "monetization.sql",
@@ -46,6 +55,7 @@ LEGACY_MIGRATION_ORDER: tuple[str, ...] = (
     "escrow_ai_first.sql",
     "group_agent_brain.sql",
     "group_admin_sync.sql",
+    "group_onboarding_panel.sql",
 )
 
 SCHEMA_MIGRATIONS_DDL = """

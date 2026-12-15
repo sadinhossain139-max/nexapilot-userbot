@@ -60,6 +60,10 @@ from escrow_api import (
     configure_escrow_runtime,
     router as escrow_router,
 )
+from group_panel_api import (
+    configure_group_panel_runtime,
+    router as group_panel_router,
+)
 
 LOG_LEVEL_NAME = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_LEVEL = getattr(logging, LOG_LEVEL_NAME, logging.INFO)
@@ -378,6 +382,23 @@ async def lifespan(_app: FastAPI):
         moderation_service=moderation_service,
         bot=nexapilot_bot,
     )
+    if escrow_service is not None and moderation_service is not None:
+        from group_panel_service import GroupPanelService
+
+        group_panel_service = GroupPanelService(
+            escrow_service=escrow_service,
+            moderation_service=moderation_service,
+            group_agent=getattr(nexapilot_bot, "_group_agent", None),
+            notifier=getattr(nexapilot_bot, "_admin_notifier", None),
+            bot_username=getattr(nexapilot_bot, "bot_username", "") or "NexaPilotAppBot",
+        )
+        if nexapilot_bot is not None:
+            nexapilot_bot._group_panel_service = group_panel_service
+        configure_group_panel_runtime(
+            panel_service=group_panel_service,
+            group_agent=getattr(nexapilot_bot, "_group_agent", None),
+            bot=nexapilot_bot,
+        )
 
     if escrow_service is not None and moderation_service is not None:
         async def _escrow_and_moderation_tick() -> None:
@@ -490,6 +511,7 @@ app = FastAPI(
 app.include_router(webapp_router)
 app.include_router(admin_router)
 app.include_router(escrow_router)
+app.include_router(group_panel_router)
 
 
 @app.middleware("http")
