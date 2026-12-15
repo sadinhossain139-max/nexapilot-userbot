@@ -134,14 +134,25 @@ class NexaPilotBot:
         self.escrow_service = escrow_service
         self.moderation_service = moderation_service
         self._escrow_cmd_router: Any = None
+        self._escrow_ai_coordinator: Any = None
         self._context_detector: Any = None
-        self._group_recent_msgs: dict[int, list[str]] = {}
+        self._group_recent_msgs: dict[int, list[dict[str, Any]]] = {}
+        self._group_member_cache: dict[tuple[int, str], dict[str, Any]] = {}
         if escrow_service is not None and moderation_service is not None:
             from context_detector import ContextAwareDetector
+            from escrow_ai_coordinator import EscrowAICoordinator
             from escrow_commands import EscrowSlashCommandRouter
 
+            self._escrow_ai_coordinator = EscrowAICoordinator(
+                escrow_service=escrow_service,
+                moderation_service=moderation_service,
+                proxy_pool=getattr(agent_engine, "proxy_pool", None),
+                member_resolver=self._resolve_group_username,
+            )
             self._escrow_cmd_router = EscrowSlashCommandRouter(
-                escrow_service=escrow_service, moderation_service=moderation_service
+                escrow_service=escrow_service,
+                moderation_service=moderation_service,
+                ai_coordinator=self._escrow_ai_coordinator,
             )
             self._context_detector = ContextAwareDetector(store=escrow_service.store)
 
@@ -3741,6 +3752,42 @@ class NexaPilotBot:
         except Exception as exc:
             logger.debug("Auto-unmute restrict_chat_member skipped (%s/%s): %s", group_chat_id, user_id, exc)
 
+    async def _resolve_group_username(self, group_chat_id: int, username: str) -> Any:
+        """Resolve @username strictly as a verified member of group_chat_id (cache -> Telegram get_chat_member)."""
+        from escrow_ai_coordinator import ResolvedMember
+
+        clean = str(username or "").strip().lstrip("@").lower()
+        if not clean:
+            return None
+        cached = self._group_member_cache.get((int(group_chat_id), clean))
+        if cached:
+            return ResolvedMember(
+                user_id=int(cached["user_id"]),
+                username=cached.get("username") or clean,
+                display_name=cached.get("display_name"),
+                is_member=True,
+            )
+        try:
+            member = await self.client.get_chat_member(int(group_chat_id), f"@{clean}")
+            u = getattr(member, "user", None)
+            st = str(getattr(member, "status", "") or "").lower()
+            if u and not getattr(u, "is_bot", False) and not any(k in st for k in ("left", "kicked", "banned")):
+                dname = " ".join(filter(None, [getattr(u, "first_name", ""), getattr(u, "last_name", "")])).strip()
+                self._group_member_cache[(int(group_chat_id), clean)] = {
+                    "user_id": int(u.id),
+                    "username": getattr(u, "username", None) or clean,
+                    "display_name": dname,
+                }
+                return ResolvedMember(
+                    user_id=int(u.id),
+                    username=getattr(u, "username", None) or clean,
+                    display_name=dname,
+                    is_member=True,
+                )
+        except Exception:
+            pass
+        return None
+
     async def post_escrow_group_event(
         self,
         deal: dict[str, Any],
@@ -3822,12 +3869,88 @@ class NexaPilotBot:
 
         parts = data.split(":")
         # Patterns:
+        # np:esc:prop:confirm:{prop_id} | np:esc:prop:cancel:{prop_id}
         # np:esc:offer:accept:{deal_id} | np:esc:offer:decline:{deal_id}
         # np:esc:pay:approve:{deal_id}  | np:esc:pay:reject:{deal_id}
         # np:esc:deliver:{deal_id}
         # np:esc:confirm:{deal_id}      | np:esc:dispute:{deal_id}
         # np:esc:wallet:approve:{admin_id} | np:esc:wallet:reject:{admin_id}
         try:
+            from escrow_ai_coordinator import is_anonymous_admin_actor
+
+            cq_msg = getattr(cq, "message", None)
+            cq_chat_id = int(cq_msg.chat.id) if (cq_msg and getattr(cq_msg, "chat", None)) else None
+            cq_user = getattr(cq, "from_user", None)
+            if is_anonymous_admin_actor(
+                user_id=actor_id,
+                username=getattr(cq_user, "username", None) if cq_user else None,
+                chat_id=cq_chat_id,
+            ):
+                if self._escrow_ai_coordinator is not None and cq_chat_id is not None:
+                    await self._escrow_ai_coordinator.check_and_warn_anonymous_admin(
+                        chat_id=cq_chat_id,
+                        user_id=actor_id,
+                        username=getattr(cq_user, "username", None) if cq_user else None,
+                        attempted_action=f"callback:{data}",
+                    )
+                try:
+                    await cq.answer(
+                        "🚫 Anonymous Admin হিসেবে Escrow অ্যাকশন করা যাবে না। 'Remain Anonymous' বন্ধ করুন।",
+                        show_alert=True,
+                    )
+                except Exception:
+                    pass
+                return
+
+            if len(parts) >= 5 and parts[2] == "prop" and self._escrow_ai_coordinator is not None:
+                action_kind = parts[3]
+                prop_id = parts[4]
+                if action_kind == "confirm":
+                    res = await self._escrow_ai_coordinator.confirm_proposal(
+                        proposal_id=prop_id, actor_id=actor_id
+                    )
+                    if res.get("scammer_alert"):
+                        await self.edit_ui(
+                            cq,
+                            RichText().line(
+                                f"🚨 স্ক্যামার অ্যালার্ট! ডিল {res['deal']['id']} বাতিল করা হয়েছে।", icon="warn"
+                            ),
+                        )
+                        return
+                    deal = res["deal"]
+                    adm = res.get("assigned_admin") or {}
+                    buyer_tag = format_user_mention(deal.get("buyer_id"), deal.get("buyer_username"))
+                    seller_tag = format_user_mention(deal.get("seller_id"), deal.get("seller_username"))
+                    adm_tag = format_user_mention(
+                        deal.get("assigned_admin_id"), adm.get("username"), adm.get("display_name")
+                    )
+                    await self.edit_ui(cq, RichText().line(f"✅ ডিল {deal['id']} তৈরি হয়েছে!", icon="ok"))
+                    kb = InlineKeyboardMarkup(
+                        [
+                            [
+                                make_button("Accept Deal (Admin)", f"np:esc:offer:accept:{deal['id']}", "approve", style="success"),
+                                make_button("Decline", f"np:esc:offer:decline:{deal['id']}", "reject", style="danger"),
+                            ]
+                        ]
+                    )
+                    await self.post_escrow_group_event(
+                        deal,
+                        f"নতুন Escrow ডিল — {deal['id']}",
+                        [
+                            f"ক্রেতা: {buyer_tag} | বিক্রেতা: {seller_tag}",
+                            f"আইটেম: {deal['item_description']}",
+                            f"দাম: ৳{deal['amount']} | ফি: ৳{deal['fee_amount']} ({deal.get('fee_payer', 'seller')})",
+                            f"ক্রেতা পাঠাবেন: ৳{deal['buyer_total_payable']} | বিক্রেতা পাবেন: ৳{deal['seller_payout']}",
+                            f"নির্ধারিত এডমিন: {adm_tag} — ৫ মিনিটের মধ্যে Accept চাপুন।",
+                        ],
+                        icon="payment",
+                        reply_markup=kb,
+                    )
+                else:
+                    await self._escrow_ai_coordinator.cancel_proposal(proposal_id=prop_id, actor_id=actor_id)
+                    await self.edit_ui(cq, RichText().line("❌ ডিল প্রস্তাবটি বাতিল করা হয়েছে।", icon="warn"))
+                return
+
             if len(parts) >= 5 and parts[2] == "offer":
                 accept = parts[3] == "accept"
                 deal_id = parts[4]
@@ -4058,13 +4181,30 @@ class NexaPilotBot:
             return
 
         sender = getattr(message, "from_user", None)
-        if not sender or getattr(sender, "is_bot", False):
+        sender_chat = getattr(message, "sender_chat", None)
+        sender_chat_id = int(sender_chat.id) if sender_chat is not None else None
+        if sender is not None and getattr(sender, "is_bot", False) and int(sender.id) != 1087968824:
             return
-        uid = int(sender.id)
-        uname = getattr(sender, "username", None)
+        if sender is None and sender_chat_id != gid:
+            return
+        uid: int | None = int(sender.id) if sender is not None else None
+        uname = getattr(sender, "username", None) if sender is not None else None
+        display_name_full = (
+            " ".join(filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])).strip()
+            if sender is not None
+            else ""
+        )
         txt = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
 
-        # 1. Phase 2 Slash Commands (/deal, /warn, /mute, /ban, /scammer, Rose commands)
+        # Cache verified group member username for instant @username resolution
+        if uid is not None and uname and uid != 1087968824:
+            self._group_member_cache[(gid, str(uname).lstrip("@").lower())] = {
+                "user_id": uid,
+                "username": str(uname).lstrip("@"),
+                "display_name": display_name_full,
+            }
+
+        # 1. Backup Slash Commands (/deal, /trx, /warn, /mute, /ban, /scammer, Rose commands)
         if txt.startswith("/") and self._escrow_cmd_router is not None:
             reply_msg = getattr(message, "reply_to_message", None)
             reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
@@ -4072,6 +4212,7 @@ class NexaPilotBot:
                 chat_id=gid,
                 actor_id=uid,
                 actor_username=uname,
+                sender_chat_id=sender_chat_id,
                 text=txt,
                 reply_to_user_id=int(reply_user.id) if reply_user else None,
                 reply_to_username=getattr(reply_user, "username", None) if reply_user else None,
@@ -4124,6 +4265,26 @@ class NexaPilotBot:
                 return
 
         try:
+            from escrow_ai_coordinator import GroupMessageContext, is_anonymous_admin_actor
+
+            if is_anonymous_admin_actor(
+                user_id=uid, sender_chat_id=sender_chat_id, chat_id=gid, username=uname
+            ):
+                if self._escrow_ai_coordinator is not None and txt:
+                    ai_anon = await self._escrow_ai_coordinator.handle_group_message(
+                        GroupMessageContext(
+                            group_chat_id=gid,
+                            sender_id=uid,
+                            sender_username=uname,
+                            sender_chat_id=sender_chat_id,
+                            text=txt,
+                        )
+                    )
+                    if ai_anon.get("handled") and ai_anon.get("reply_text"):
+                        await self.send_ui(gid, RichText().line(str(ai_anon["reply_text"])))
+                return
+
+            assert uid is not None
             is_owner = self.moderation_service.is_owner(uid)
             is_adm_or_owner = await self.moderation_service.is_admin_or_owner(uid)
 
@@ -4236,35 +4397,86 @@ class NexaPilotBot:
                         pass
                 return
 
-            # 6. Context-Aware Text Detection (Bangla/Banglish/English + deal-state aware)
+            # 6. Context-Aware Text Detection (ck/check, inbox/DM warning, skip)
             recent = self._group_recent_msgs.setdefault(gid, [])
-            if self._context_detector is not None and txt:
-                settings = await self.moderation_service.get_group_settings(gid)
-                if settings.get("context_ai_enabled", True):
-                    user_deals = await self.escrow_service.store.list_deals(user_id=uid, limit=10)
-                    sender_role = "owner" if is_owner else ("admin" if is_adm_or_owner else "member")
-                    decision = await self._context_detector.analyze(
+            recent_texts = [str(m.get("text") or "") for m in recent]
+            settings = await self.moderation_service.get_group_settings(gid)
+            if self._context_detector is not None and txt and settings.get("context_ai_enabled", True):
+                user_deals = await self.escrow_service.store.list_deals(user_id=uid, limit=10)
+                sender_role = "owner" if is_owner else ("admin" if is_adm_or_owner else "member")
+                decision = await self._context_detector.analyze(
+                    group_chat_id=gid,
+                    sender_id=uid,
+                    sender_role=sender_role,
+                    text=txt,
+                    active_deals=user_deals,
+                    recent_messages=recent_texts,
+                )
+                if decision.should_reply and decision.reply_text:
+                    # Group-only rule: all deal/payment prompts & admin tags stay inside the group (never DM)
+                    await self.send_ui(gid, RichText().line(decision.reply_text))
+                    recent.append({"user_id": uid, "username": uname, "display_name": display_name_full, "text": txt[:240]})
+                    if len(recent) > 12:
+                        del recent[:-12]
+                    return
+
+            # 7. AI-First Conversational Escrow (natural Bangla/Banglish/English deal intent -> confirm card)
+            if self._escrow_ai_coordinator is not None and txt and settings.get("context_ai_enabled", True):
+                reply_msg = getattr(message, "reply_to_message", None)
+                reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
+                reply_dname = (
+                    " ".join(filter(None, [getattr(reply_user, "first_name", ""), getattr(reply_user, "last_name", "")])).strip()
+                    if reply_user is not None
+                    else ""
+                )
+                ai_res = await self._escrow_ai_coordinator.handle_group_message(
+                    GroupMessageContext(
                         group_chat_id=gid,
                         sender_id=uid,
-                        sender_role=sender_role,
+                        sender_username=uname,
+                        sender_display_name=display_name_full,
+                        sender_chat_id=sender_chat_id,
                         text=txt,
-                        active_deals=user_deals,
-                        recent_messages=recent,
+                        reply_to_user_id=int(reply_user.id) if reply_user else None,
+                        reply_to_username=getattr(reply_user, "username", None) if reply_user else None,
+                        reply_to_display_name=reply_dname,
+                        reply_to_text=(
+                            getattr(reply_msg, "text", None) or getattr(reply_msg, "caption", None) or ""
+                        ).strip()
+                        if reply_msg
+                        else "",
+                        recent_messages=list(recent),
                     )
-                    if decision.should_reply and decision.reply_text:
-                        # Group-only rule: all deal/payment prompts & admin tags stay inside the group (never DM)
-                        await self.send_ui(gid, RichText().line(decision.reply_text))
-                        recent.append(txt[:200])
-                        if len(recent) > 10:
-                            del recent[:-10]
-                        return
+                )
+                if ai_res.get("handled") and ai_res.get("reply_text"):
+                    kb = None
+                    btns = ai_res.get("buttons") or []
+                    if btns:
+                        kb = InlineKeyboardMarkup(
+                            [
+                                [
+                                    make_button(
+                                        b["text"],
+                                        b["callback_data"],
+                                        "approve" if b.get("style") == "success" else "reject",
+                                        style=b.get("style", "primary"),
+                                    )
+                                    for b in btns
+                                ]
+                            ]
+                        )
+                    await self.send_ui(gid, RichText().line(str(ai_res["reply_text"])), kb)
+                    recent.append({"user_id": uid, "username": uname, "display_name": display_name_full, "text": txt[:240]})
+                    if len(recent) > 12:
+                        del recent[:-12]
+                    return
 
             if txt:
-                recent.append(txt[:200])
-                if len(recent) > 10:
-                    del recent[:-10]
+                recent.append({"user_id": uid, "username": uname, "display_name": display_name_full, "text": txt[:240]})
+                if len(recent) > 12:
+                    del recent[:-12]
 
-            # 7. Rose Keyword Filter auto-reply (fallback after context detector)
+            # 8. Rose Keyword Filter auto-reply (fallback after context & AI-first detectors)
             if txt:
                 flt = await self.moderation_service.match_keyword_filter(group_chat_id=gid, text=txt)
                 if flt:

@@ -64,16 +64,19 @@ class EscrowSlashCommandRouter:
         *,
         escrow_service: EscrowService,
         moderation_service: GroupModerationService,
+        ai_coordinator: Any = None,
     ) -> None:
         self.esc = escrow_service
         self.mod = moderation_service
+        self.ai_coordinator = ai_coordinator
 
     async def execute(
         self,
         *,
         chat_id: int,
-        actor_id: int,
+        actor_id: int | None,
         actor_username: str | None = None,
+        sender_chat_id: int | None = None,
         text: str,
         reply_to_user_id: int | None = None,
         reply_to_username: str | None = None,
@@ -82,6 +85,36 @@ class EscrowSlashCommandRouter:
         cmd, args = parse_command(text)
         if cmd not in SLASH_COMMANDS:
             return {"handled": False, "ok": False, "reply": ""}
+
+        # Anonymous Admin Safety Guard: applies to ALL escrow & moderation commands (zero state change!)
+        from escrow_ai_coordinator import is_anonymous_admin_actor
+
+        if is_anonymous_admin_actor(
+            user_id=actor_id, sender_chat_id=sender_chat_id, chat_id=chat_id, username=actor_username
+        ):
+            if self.ai_coordinator is not None:
+                anon = await self.ai_coordinator.check_and_warn_anonymous_admin(
+                    chat_id=chat_id,
+                    user_id=actor_id,
+                    sender_chat_id=sender_chat_id,
+                    username=actor_username,
+                    attempted_action=f"slash_command:/{cmd}",
+                )
+                return {
+                    "handled": True,
+                    "ok": False,
+                    "anonymous_blocked": True,
+                    "reply": anon["warning_text"],
+                }
+            return {
+                "handled": True,
+                "ok": False,
+                "anonymous_blocked": True,
+                "reply": (
+                    "⚠️ Anonymous Admin হিসেবে Escrow ডিল তৈরি, পেমেন্ট Approve বা মডারেশন কমান্ড চালানো যাবে না।\n"
+                    "গ্রুপ Admin সেটিংস থেকে 'Remain Anonymous' বন্ধ করে নিজের অ্যাকাউন্ট থেকে চেষ্টা করুন।"
+                ),
+            }
 
         # Owner Rule (2026-12-15): Escrow deals & money communication happen in the GROUP ONLY, never DM/inbox.
         if cmd in GROUP_ONLY_ESCROW_COMMANDS and int(chat_id) >= 0:
@@ -95,9 +128,10 @@ class EscrowSlashCommandRouter:
                 ),
             }
 
+        assert actor_id is not None
         try:
             if cmd == "deal":
-                return await self._cmd_deal(chat_id, actor_id, actor_username, args, reply_to_user_id, reply_to_username)
+                return await self._cmd_deal(chat_id, int(actor_id), actor_username, args, reply_to_user_id, reply_to_username)
             if cmd == "trx":
                 return await self._cmd_trx(actor_id, args)
             if cmd == "warn":
@@ -187,8 +221,8 @@ class EscrowSlashCommandRouter:
         tokens = args.split()
         if not tokens:
             raise EscrowValidationError(
-                "ব্যবহার: সেলারের মেসেজে রিপ্লাই দিয়ে `/deal <টাকা> [buyer|seller|split] <আইটেম>` "
-                "অথবা `/deal <seller_id> <টাকা> [buyer|seller|split] <আইটেম>` অথবা `/deal NP-XXXX`"
+                "ব্যবহার: বিক্রেতার মেসেজে রিপ্লাই দিয়ে `/deal <টাকা> [buyer|seller|split] <আইটেম>` "
+                "অথবা `/deal @username <টাকা> [buyer|seller|split] <আইটেম>` অথবা `/deal NP-XXXX`"
             )
 
         if len(tokens) == 1 and tokens[0].upper().startswith("NP-"):
@@ -209,13 +243,33 @@ class EscrowSlashCommandRouter:
         seller_id: int | None = None
         seller_username = reply_to_username
         idx = 0
-        if reply_to_user_id is not None and not (tokens[0].isdigit() and len(tokens) >= 3 and re.match(r"^\d+(\.\d+)?$", tokens[1])):
+        if tokens[0].startswith("@") and len(tokens[0]) >= 2:
+            uname_raw = tokens[0].lstrip("@")
+            if self.ai_coordinator is None:
+                raise EscrowValidationError(
+                    f"`@{uname_raw}`-কে খুঁজে পাওয়া যায়নি। অনুগ্রহ করে বিক্রেতার মেসেজে **Reply** দিয়ে `/deal` করুন।"
+                )
+            resolved, err_msg = await self.ai_coordinator.resolve_seller_by_username(
+                group_chat_id=chat_id, username=uname_raw, buyer_id=actor_id
+            )
+            if err_msg or resolved is None:
+                raise EscrowValidationError(
+                    err_msg or f"`@{uname_raw}`-কে এই গ্রুপে পাওয়া যায়নি। অনুগ্রহ করে বিক্রেতার মেসেজে Reply দিয়ে চেষ্টা করুন।"
+                )
+            seller_id = int(resolved.user_id)
+            seller_username = resolved.username or uname_raw
+            idx = 1
+        elif reply_to_user_id is not None and not (
+            tokens[0].isdigit() and len(tokens) >= 3 and re.match(r"^\d+(\.\d+)?$", tokens[1])
+        ):
             seller_id = int(reply_to_user_id)
-        else:
-            if not tokens[0].isdigit():
-                raise EscrowValidationError("সেলারের মেসেজে রিপ্লাই দিন অথবা সঠিক numeric `seller_id` দিন।")
+        elif tokens[0].isdigit():
             seller_id = int(tokens[0])
             idx = 1
+        else:
+            raise EscrowValidationError(
+                "কার সাথে ডিল করবেন বোঝা যায়নি। অনুগ্রহ করে বিক্রেতাকে `@username` দিয়ে মেনশন করুন অথবা বিক্রেতার মেসেজে **Reply** দিয়ে `/deal` করুন।"
+            )
 
         if idx >= len(tokens):
             raise EscrowValidationError("ডিলের পরিমাণ (টাকা) দিন।")

@@ -563,6 +563,38 @@ class SupabaseEscrowStore:
         )
         return list(res.data or [])
 
+    # -- AI-First: Pending Deal Proposals (Confirm-Before-Create) --
+
+    async def create_pending_proposal(self, row: dict[str, Any]) -> dict[str, Any]:
+        now = _now_iso()
+        payload = {**row, "created_at": row.get("created_at") or now, "updated_at": now}
+        res = await self._run(
+            lambda p=payload: self._client.table("escrow_pending_proposals").insert(p).execute()
+        )
+        return res.data[0] if res.data else payload
+
+    async def get_pending_proposal(self, proposal_id: str) -> dict[str, Any] | None:
+        pid = str(proposal_id).strip().upper()
+        res = await self._run(
+            lambda: self._client.table("escrow_pending_proposals")
+            .select("*")
+            .eq("id", pid)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    async def update_pending_proposal(self, proposal_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        pid = str(proposal_id).strip().upper()
+        payload = {**updates, "updated_at": _now_iso()}
+        res = await self._run(
+            lambda p=payload: self._client.table("escrow_pending_proposals")
+            .update(p)
+            .eq("id", pid)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
 
 
 class InMemoryEscrowStore:
@@ -1017,4 +1049,35 @@ class InMemoryEscrowStore:
 
     async def list_federations(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(f) for f in self.federations.values()]
+
+    # -- AI-First: Pending Deal Proposals --
+
+    async def create_pending_proposal(self, row: dict[str, Any]) -> dict[str, Any]:
+        if not hasattr(self, "pending_proposals"):
+            self.pending_proposals: dict[str, dict[str, Any]] = {}
+        now = _now_iso()
+        pid = str(row["id"]).strip().upper()
+        rec = {
+            "status": "pending",
+            "created_at": row.get("created_at") or now,
+            "updated_at": now,
+            **copy.deepcopy(row),
+            "id": pid,
+        }
+        self.pending_proposals[pid] = rec
+        return copy.deepcopy(rec)
+
+    async def get_pending_proposal(self, proposal_id: str) -> dict[str, Any] | None:
+        props = getattr(self, "pending_proposals", {})
+        rec = props.get(str(proposal_id).strip().upper())
+        return copy.deepcopy(rec) if rec else None
+
+    async def update_pending_proposal(self, proposal_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        props = getattr(self, "pending_proposals", {})
+        pid = str(proposal_id).strip().upper()
+        if pid not in props:
+            return None
+        props[pid].update(copy.deepcopy(updates))
+        props[pid]["updated_at"] = _now_iso()
+        return copy.deepcopy(props[pid])
 
