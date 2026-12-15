@@ -4445,6 +4445,7 @@ class NexaPilotBot:
                         ).strip()
                         if reply_msg
                         else "",
+                        reply_to_is_bot=bool(reply_user and getattr(reply_user, "is_bot", False)),
                         recent_messages=list(recent),
                     )
                 )

@@ -313,6 +313,166 @@ class TestAIFirstEscrow(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(dm["action"], "dm_refused")
 
+    # 7. Exact Live Reproduction from @tedtbuysell (2026-12-15): Never Stall After Clarifying Question!
+    async def test_live_reproduction_clarifying_flow_usd_seller_answer_and_price_update(self) -> None:
+        from escrow_ai_coordinator import parse_clarifying_answer
+
+        # Verify natural item/price parser forms
+        p1 = parse_clarifying_answer("Name Test account, and price 10$")
+        self.assertTrue(p1.is_plausible)
+        self.assertEqual(p1.item_description, "Test account")
+        self.assertIsNone(p1.bdt_amount)
+        self.assertEqual(p1.foreign_currency, ("USD", 10.0))
+
+        p2 = parse_clarifying_answer("item er nam test account, price 10 dollar")
+        self.assertEqual(p2.item_description, "test account")
+        self.assertEqual(p2.foreign_currency, ("USD", 10.0))
+
+        p3 = parse_clarifying_answer("test account, 10 dollar")
+        self.assertEqual(p3.item_description, "test account")
+        self.assertEqual(p3.foreign_currency, ("USD", 10.0))
+
+        p4 = parse_clarifying_answer("iPhone 20 and price 12000tk")
+        self.assertEqual(p4.item_description, "iPhone 20")
+        self.assertEqual(p4.bdt_amount, 12000.0)
+
+        p5 = parse_clarifying_answer("টেস্ট আইটেম, দাম ১,৫০০ টাকা")
+        self.assertEqual(p5.bdt_amount, 1500.0)
+
+        # Step 1: Mr Dulal (BUYER_ID) replies "Ei ta kinbo" to Ava (SELLER_ID)'s "Hi"
+        r1 = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=BUYER_ID,
+                sender_username="buyer_bd",
+                text="Ei ta kinbo",
+                reply_to_user_id=SELLER_ID,
+                reply_to_username="seller_bd",
+                reply_to_text="Hi",
+            )
+        )
+        self.assertTrue(r1["handled"])
+        self.assertEqual(r1["action"], "clarify")
+        self.assertEqual(r1["reason_code"], "clarify_amount_needed")
+
+        # Step 2: Mr Dulal answers "Name Test account, and price 10$" (WITHOUT replying to bot)
+        # MUST NOT go silent, MUST NOT invent USD->BDT conversion, MUST NOT create a deal!
+        r2 = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=BUYER_ID,
+                sender_username="buyer_bd",
+                text="Name Test account, and price 10$",
+            )
+        )
+        self.assertTrue(r2["handled"])
+        self.assertEqual(r2["action"], "clarify_currency")
+        self.assertEqual(r2["reason_code"], "clarify_foreign_currency_bdt_needed")
+        self.assertIn("$10", r2["reply_text"])
+        self.assertIn("BDT", r2["reply_text"])
+        self.assertEqual(len(self.store.deals), 0)
+
+        # Step 3: Ava (SELLER_ID!) repeats "Name Test account, and price 10$" -> still visible reply, never silent
+        r3 = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=SELLER_ID,
+                sender_username="seller_bd",
+                text="Name Test account, and price 10$",
+            )
+        )
+        self.assertTrue(r3["handled"])
+        self.assertEqual(r3["action"], "clarify_currency")
+
+        # Step 4: Clarifying answer "test item, dam 100 taka" -> confirm-before-create card!
+        r4 = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=BUYER_ID,
+                sender_username="buyer_bd",
+                text="test item, dam 100 taka",
+            )
+        )
+        self.assertTrue(r4["handled"])
+        self.assertEqual(r4["action"], "confirm_proposal")
+        self.assertEqual(r4["proposal"]["amount"], 100.0)
+        self.assertEqual(r4["proposal"]["fee_amount"], 20.0)  # <=1000 flat 20 BDT
+        self.assertIn("হ্যাঁ, ডিল শুরু করো", [b["text"] for b in r4["buttons"]])
+
+        # Step 5: Ava (SELLER_ID, without replying to bot!) changes item/price to "iPhone 20 and price 12000tk"
+        # -> updates pending proposal and shows updated confirm-before-create card!
+        r5 = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=SELLER_ID,
+                sender_username="seller_bd",
+                text="iPhone 20 and price 12000tk",
+            )
+        )
+        self.assertTrue(r5["handled"])
+        self.assertEqual(r5["action"], "confirm_proposal")
+        self.assertTrue(r5["updated"])
+        self.assertEqual(r5["reason_code"], "clarify_proposal_updated")
+        self.assertEqual(r5["proposal"]["item_description"], "iPhone 20")
+        self.assertEqual(r5["proposal"]["amount"], 12000.0)
+        self.assertEqual(r5["proposal"]["fee_amount"], 240.0)  # 2% of 12,000 = 240 BDT
+        self.assertIn("@buyer_bd", r5["reply_text"])
+        self.assertIn("@seller_bd", r5["reply_text"])
+        self.assertIn("12000", r5["reply_text"])
+        self.assertIn("240", r5["reply_text"])
+        self.assertIn("হ্যাঁ, ডিল শুরু করো", [b["text"] for b in r5["buttons"]])
+        # Still ZERO real deals created until buyer clicks Confirm!
+        self.assertEqual(len(self.store.deals), 0)
+
+        # Verify reason codes were recorded in audit log
+        codes = {a.get("action") for a in self.store.audit_logs}
+        self.assertIn("clarify_amount_needed", codes)
+        self.assertIn("clarify_foreign_currency_bdt_needed", codes)
+        self.assertIn("clarify_accepted_proposal_created", codes)
+        self.assertIn("clarify_proposal_updated", codes)
+
+    # 8. Buyer == Seller Guard & Anonymous Admin Blocked on Clarifying Answer
+    async def test_buyer_equals_seller_blocked_and_anon_admin_clarify_blocked(self) -> None:
+        # Buyer mentions their own username -> NO proposal created, natural Bengali prompt (no numeric ID asked)
+        self_m = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=BUYER_ID,
+                sender_username="buyer_bd",
+                text="@buyer_bd theke 1000 taka deal korbo",
+            )
+        )
+        self.assertTrue(self_m["handled"])
+        self.assertEqual(self_m["action"], "clarify_seller")
+        self.assertIn("নিজের সাথে নিজে", self_m["reply_text"])
+        self.assertNotIn("numeric", self_m["reply_text"].lower())
+
+        # Start a legitimate clarifying draft, then anonymous admin tries to send clarifying answer -> BLOCKED!
+        await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=BUYER_ID,
+                sender_username="buyer_bd",
+                text="Ei ta kinbo",
+                reply_to_user_id=SELLER_ID,
+                reply_to_username="seller_bd",
+                reply_to_text="Hi",
+            )
+        )
+        anon_ans = await self.coordinator.handle_group_message(
+            GroupMessageContext(
+                group_chat_id=GROUP_ID,
+                sender_id=GROUP_ANONYMOUS_BOT_ID,
+                sender_username="GroupAnonymousBot",
+                sender_chat_id=GROUP_ID,
+                text="iPhone 20 and price 12000tk",
+            )
+        )
+        self.assertTrue(anon_ans["handled"])
+        self.assertTrue(anon_ans.get("anonymous_blocked"))
+        self.assertIn("Anonymous Admin", anon_ans["reply_text"])
+        self.assertEqual(len(self.store.deals), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

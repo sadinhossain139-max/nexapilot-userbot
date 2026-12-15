@@ -25,11 +25,28 @@ PROPOSAL_TTL_MINUTES = 10
 
 _BN_DIGIT_MAP = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
-# Mention & amount extractors
+# Mention & amount extractors (Bangla / Banglish / English + BDT & USD detection)
 _MENTION_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_]{3,31})")
 _AMOUNT_RE = re.compile(
     r"(?:(?:৳|tk\.?|taka|bdt|টাকা)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)|"
     r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:৳|tk\.?|taka|takay|bdt|টাকা|টাকায়|টাকায়))",
+    re.IGNORECASE,
+)
+_USD_AMOUNT_RE = re.compile(
+    r"(?:(?:\$|usd|us\$|dollar|dollars|ডলার)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)|"
+    r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:\$|usd|dollar|dollars|ডলার))",
+    re.IGNORECASE,
+)
+_PRICE_LABEL_NUM_RE = re.compile(
+    r"(?:price|dam|দাম|amount|rate|মুল্য|মূল্য)\s*(?:is|holo|হলো|হল|[:=\-])?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\b",
+    re.IGNORECASE,
+)
+_ITEM_LABEL_RE = re.compile(
+    r"(?:item(?:\s+er)?\s*(?:nam|name)|product(?:\s*name)?|আইটেম(?:ের)?\s*নাম|name|nam|নাম)\s*(?:is|holo|হলো|[:=\-])?\s*([^,।\n]+?)(?=\s*(?:,|।|\band\b|\bprice\b|\bdam\b|দাম|৳|\$|\btk\b|\btaka\b|\bdollar\b|\busd\b|টাকা|$))",
+    re.IGNORECASE,
+)
+_CLARIFY_LABEL_CUE_RE = re.compile(
+    r"(?:\b(?:name|nam|item|price|dam|dollar|usd|taka|tk|bdt)\b|নাম|আইটেম|দাম|টাকা|ডলার|\$|৳)",
     re.IGNORECASE,
 )
 
@@ -87,6 +104,7 @@ class GroupMessageContext:
     reply_to_username: str | None = None
     reply_to_display_name: str | None = None
     reply_to_text: str = ""
+    reply_to_is_bot: bool = False
     recent_messages: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -97,7 +115,39 @@ class IntentAnalysis:
     reason: str
     item_description: str | None = None
     amount: float | None = None
+    foreign_currency: tuple[str, float] | None = None
     fee_payer: str = "seller"
+    mentioned_usernames: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PendingDealDraft:
+    draft_id: str
+    group_chat_id: int
+    proposer_id: int
+    buyer_id: int
+    buyer_username: str | None = None
+    buyer_display_name: str | None = None
+    seller_id: int | None = None
+    seller_username: str | None = None
+    seller_display_name: str | None = None
+    item_description: str | None = None
+    amount: float | None = None
+    fee_payer: str = "seller"
+    foreign_currency: tuple[str, float] | None = None
+    proposal_id: str | None = None
+    status: str = "clarifying"  # "clarifying" | "awaiting_confirm"
+    created_ts: float = field(default_factory=time.monotonic)
+    updated_ts: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class ParsedClarifyingAnswer:
+    is_plausible: bool
+    item_description: str | None = None
+    bdt_amount: float | None = None
+    foreign_currency: tuple[str, float] | None = None
+    fee_payer: str | None = None
     mentioned_usernames: list[str] = field(default_factory=list)
 
 
@@ -123,17 +173,42 @@ def is_anonymous_admin_actor(
     return False
 
 
-def _extract_amount(text: str) -> float | None:
+def _extract_foreign_currency(text: str) -> tuple[str, float] | None:
+    """Detect USD / dollar amounts (e.g. '10$', '$10', '10 dollar', '10 USD', '১০ ডলার')."""
     norm = str(text or "").translate(_BN_DIGIT_MAP)
-    m = _AMOUNT_RE.search(norm)
+    m = _USD_AMOUNT_RE.search(norm)
     if not m:
         return None
     raw_num = (m.group(1) or m.group(2) or "").replace(",", "").strip()
     try:
         val = float(raw_num)
-        return val if val > 0 else None
+        return ("USD", val) if val > 0 else None
     except ValueError:
         return None
+
+
+def _extract_amount(text: str, *, allow_labeled_plain_number: bool = False) -> float | None:
+    """Extract BDT amount (never mistakes USD/dollar numbers for BDT)."""
+    norm = str(text or "").translate(_BN_DIGIT_MAP)
+    # Strip explicit USD amounts first so 'price 10$' is never misread as 10 BDT
+    without_usd = _USD_AMOUNT_RE.sub(" ", norm)
+    m = _AMOUNT_RE.search(without_usd)
+    if m:
+        raw_num = (m.group(1) or m.group(2) or "").replace(",", "").strip()
+        try:
+            val = float(raw_num)
+            return val if val > 0 else None
+        except ValueError:
+            pass
+    if allow_labeled_plain_number:
+        ml = _PRICE_LABEL_NUM_RE.search(without_usd)
+        if ml:
+            try:
+                val = float(ml.group(1).replace(",", "").strip())
+                return val if val > 0 else None
+            except ValueError:
+                pass
+    return None
 
 
 def _extract_fee_payer(text: str) -> str:
@@ -146,25 +221,87 @@ def _extract_fee_payer(text: str) -> str:
 
 
 def _extract_item_hint(text: str, reply_text: str = "") -> str | None:
+    for src in (text, reply_text):
+        s = str(src or "").strip()
+        if not s:
+            continue
+        m_lbl = _ITEM_LABEL_RE.search(s)
+        if m_lbl:
+            cand = re.sub(r"[\s,।!?:\-]+$", "", m_lbl.group(1).strip())
+            if len(cand) >= 2:
+                return cand[:120]
     for src in (reply_text, text):
         s = str(src or "").strip()
         if not s:
             continue
-        # Remove mentions, commands, amounts, and common boilerplate intent words
+        # Remove mentions, commands, BDT & USD amounts, and common boilerplate words
         cleaned = _MENTION_RE.sub("", s)
+        cleaned = _USD_AMOUNT_RE.sub("", cleaned)
         cleaned = _AMOUNT_RE.sub("", cleaned)
+        cleaned = _PRICE_LABEL_NUM_RE.sub("", cleaned)
         cleaned = re.sub(
-            r"(?:ami|আমি|deal|ডিল|korbo|করব|করবো|korte\s*chai|করতে\s*চাই|kinbo|কিনব|কিনবো|"
-            r"admin|এডমিন|dorkar|দরকার|lagbe|লাগবে|escrow|এসক্রো|bhai|ভাই|bro|pls|please|"
-            r"ei|এই|eta|এটা|item\s*ta|আইটেমটা|theke|থেকে|sathe|সাথে|koren|করেন)",
+            r"(?:\b(?:ami|deal|korbo|korte\s*chai|kinbo|nibo|admin|dorkar|lagbe|escrow|bhai|bro|pls|please|"
+            r"ei|eta|item\s*ta|item|er|nam|name|price|dam|and|ar|theke|sathe|koren|sell|selling|hi|hello|hey)\b|"
+            r"আমি|ডিল|করব|করবো|করতে\s*চাই|কিনব|কিনবো|নিব|নিবো|এডমিন|দরকার|লাগবে|এসক্রো|ভাই|"
+            r"এই|এটা|আইটেমটা|আইটেম|নাম|দাম|আর|এবং|থেকে|সাথে|করেন|বিক্রি)",
             " ",
             cleaned,
             flags=re.IGNORECASE,
         )
         cleaned = re.sub(r"[\s,।!?:\-]+", " ", cleaned).strip()
-        if len(cleaned) >= 2:
+        if len(cleaned) >= 2 and not cleaned.isdigit():
             return cleaned[:120]
     return None
+
+
+def parse_clarifying_answer(text: str, *, allow_bare_number: bool = False) -> ParsedClarifyingAnswer:
+    """
+    Parse natural clarifying answers for an active pending deal draft:
+      - 'Name Test account, and price 10$'
+      - 'item er nam test account, price 10 dollar'
+      - 'test account, 10 dollar'
+      - 'test item, dam 100 taka'
+      - 'iPhone 20 and price 12000tk'
+      - '1200' (when allow_bare_number=True and draft already awaits BDT amount)
+    """
+    raw = str(text or "").strip()
+    if not raw or raw.startswith("/"):
+        return ParsedClarifyingAnswer(is_plausible=False)
+
+    norm = raw.translate(_BN_DIGIT_MAP)
+    mentions = [m.lower() for m in _MENTION_RE.findall(raw) if m.lower() not in ("admin", "admins")]
+    foreign = _extract_foreign_currency(norm)
+    bdt = _extract_amount(norm, allow_labeled_plain_number=True)
+    if bdt is None and allow_bare_number and foreign is None:
+        m_bare = re.fullmatch(r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)", norm.strip())
+        if m_bare:
+            try:
+                val = float(m_bare.group(1).replace(",", ""))
+                if val > 0:
+                    bdt = val
+            except ValueError:
+                pass
+
+    item = _extract_item_hint(raw)
+    fee_payer = _extract_fee_payer(raw) if any(
+        k in raw.lower() for k in ("fee", "ফি", "split", "half", "ভাগাভাগি", "buyer")
+    ) else None
+
+    has_cue = bool(_CLARIFY_LABEL_CUE_RE.search(raw))
+    is_plausible = bool(
+        bdt is not None
+        or foreign is not None
+        or mentions
+        or (has_cue and item is not None)
+    )
+    return ParsedClarifyingAnswer(
+        is_plausible=is_plausible,
+        item_description=item,
+        bdt_amount=bdt,
+        foreign_currency=foreign,
+        fee_payer=fee_payer,
+        mentioned_usernames=mentions,
+    )
 
 
 def detect_deal_intent(ctx: GroupMessageContext) -> IntentAnalysis:
@@ -186,19 +323,25 @@ def detect_deal_intent(ctx: GroupMessageContext) -> IntentAnalysis:
     # Ignore @admin mentions (those are moderation reports, not sellers)
     seller_mentions = [u for u in mentions if u not in ("admin", "admins")]
 
-    amount = _extract_amount(raw)
-    if amount is None and ctx.reply_to_text:
-        amount = _extract_amount(ctx.reply_to_text)
+    amount = _extract_amount(raw, allow_labeled_plain_number=True)
+    if amount is None and ctx.reply_to_text and not ctx.reply_to_is_bot:
+        amount = _extract_amount(ctx.reply_to_text, allow_labeled_plain_number=True)
+    foreign = _extract_foreign_currency(raw)
+    if foreign is None and ctx.reply_to_text and not ctx.reply_to_is_bot:
+        foreign = _extract_foreign_currency(ctx.reply_to_text)
 
     strong = bool(_STRONG_DEAL_INTENT_RE.search(raw))
     buy_cue = bool(_BUY_INTENT_RE.search(raw))
     has_reply_context = bool(
         ctx.reply_to_user_id
+        and not ctx.reply_to_is_bot
         and ctx.sender_id
         and int(ctx.reply_to_user_id) != int(ctx.sender_id)
     )
     reply_looks_like_sale = bool(
-        ctx.reply_to_text and (_SALE_POST_RE.search(ctx.reply_to_text) or _extract_amount(ctx.reply_to_text))
+        has_reply_context
+        and ctx.reply_to_text
+        and (_SALE_POST_RE.search(ctx.reply_to_text) or _extract_amount(ctx.reply_to_text) or _extract_foreign_currency(ctx.reply_to_text))
     )
 
     confidence = 0.0
@@ -206,7 +349,7 @@ def detect_deal_intent(ctx: GroupMessageContext) -> IntentAnalysis:
     if strong:
         confidence += 0.78
         reasons.append("explicit_deal_intent")
-    elif buy_cue and (has_reply_context or seller_mentions or amount is not None):
+    elif buy_cue and (has_reply_context or seller_mentions or amount is not None or foreign is not None):
         confidence += 0.72
         reasons.append("buy_intent_with_context")
     else:
@@ -221,18 +364,19 @@ def detect_deal_intent(ctx: GroupMessageContext) -> IntentAnalysis:
     elif has_reply_context:
         confidence += 0.05
         reasons.append("replied_to_member")
-    if amount is not None:
+    if amount is not None or foreign is not None:
         confidence += 0.06
         reasons.append("amount_extracted")
 
     confidence = round(min(0.98, confidence), 2)
-    item_hint = _extract_item_hint(raw, ctx.reply_to_text)
+    item_hint = _extract_item_hint(raw, "" if ctx.reply_to_is_bot else ctx.reply_to_text)
     return IntentAnalysis(
         is_deal_intent=confidence >= 0.70,
         confidence=confidence,
         reason="+".join(reasons),
         item_description=item_hint,
         amount=amount,
+        foreign_currency=foreign,
         fee_payer=_extract_fee_payer(raw),
         mentioned_usernames=seller_mentions,
     )
@@ -242,7 +386,9 @@ class EscrowAICoordinator:
     """
     AI-First Conversational Escrow Coordinator:
     - Natural Bangla/Banglish/English deal intent detection (context + confidence, never keyword-only).
+    - Stateful clarifying-answer follow-up per group (buyer, seller, or proposer — never stalls!).
     - Infers buyer/seller/item/amount from conversation, reply, or @username (NEVER asks numeric IDs!).
+    - Handles USD/dollar pricing cleanly by asking for BDT amount without inventing conversion rates.
     - Confirm-before-create in group with plain Bengali summary + (হ্যাঁ, ডিল শুরু করো / না) buttons.
     - Composes replies via Groq (AIProxyPool) with exact system numbers/IDs/masked wallet; clean Bengali fallback.
     - Blocks anonymous admins from creating/approving/moderating (rate-limited Bengali warning + audit log).
@@ -263,6 +409,8 @@ class EscrowAICoordinator:
         self.member_resolver = member_resolver
         self.anonymous_warn_cooldown_sec = float(anonymous_warn_cooldown_sec)
         self._anon_warn_ts: dict[int, float] = {}
+        # Active clarifying / awaiting-confirm drafts per group_chat_id (TTL = PROPOSAL_TTL_MINUTES)
+        self._active_drafts: dict[int, list[PendingDealDraft]] = {}
 
     async def check_and_warn_anonymous_admin(
         self,
@@ -407,155 +555,177 @@ class EscrowAICoordinator:
             logger.debug("AI reply composition fallback (%s): %s", event_kind, exc)
             return fallback_text
 
-    async def handle_group_message(self, ctx: GroupMessageContext) -> dict[str, Any]:
-        """
-        Main AI-first entry point for natural group messages (non-slash).
-        Returns:
-          {handled, action, reply_text, proposal?, buttons?, scammer_alert?, anonymous_blocked?}
-        """
-        # 0. Group-only invariant
-        if int(ctx.group_chat_id) >= 0:
+    # -----------------------------------------------------------------------
+    # Active Draft / Pending Clarifying-Answer Management
+    # -----------------------------------------------------------------------
+
+    def _prune_expired_drafts(self, group_chat_id: int, now_ts: float | None = None) -> list[PendingDealDraft]:
+        ts = now_ts if now_ts is not None else time.monotonic()
+        ttl_sec = PROPOSAL_TTL_MINUTES * 60.0
+        gid = int(group_chat_id)
+        drafts = [d for d in self._active_drafts.get(gid, []) if (ts - d.updated_ts) <= ttl_sec]
+        if drafts:
+            self._active_drafts[gid] = drafts
+        else:
+            self._active_drafts.pop(gid, None)
+        return drafts
+
+    def _save_draft(self, draft: PendingDealDraft) -> PendingDealDraft:
+        gid = int(draft.group_chat_id)
+        draft.updated_ts = time.monotonic()
+        drafts = self._prune_expired_drafts(gid, draft.updated_ts)
+        # Replace existing draft with same id, or keep active list bounded
+        drafts = [d for d in drafts if d.draft_id != draft.draft_id]
+        drafts.append(draft)
+        if len(drafts) > 10:
+            drafts = drafts[-10:]
+        self._active_drafts[gid] = drafts
+        return draft
+
+    def _remove_draft_by_proposal(self, group_chat_id: int, proposal_id: str) -> None:
+        gid = int(group_chat_id)
+        pid = str(proposal_id).strip().upper()
+        drafts = self._active_drafts.get(gid, [])
+        remaining = [d for d in drafts if str(d.proposal_id or "").upper() != pid]
+        if remaining:
+            self._active_drafts[gid] = remaining
+        else:
+            self._active_drafts.pop(gid, None)
+
+    def _find_matching_drafts(self, ctx: GroupMessageContext) -> list[PendingDealDraft]:
+        """Match active drafts in this group for proposer, buyer, or seller (with or without replying to bot)."""
+        drafts = self._prune_expired_drafts(ctx.group_chat_id)
+        if not drafts or ctx.sender_id is None:
+            return []
+        sid = int(ctx.sender_id)
+        exact = [
+            d
+            for d in drafts
+            if sid in (int(d.proposer_id), int(d.buyer_id))
+            or (d.seller_id is not None and sid == int(d.seller_id))
+        ]
+        if exact:
+            return exact
+        # If user replied directly to the bot's clarifying question and a draft is waiting for a seller
+        if ctx.reply_to_is_bot:
+            open_seller = [d for d in drafts if d.seller_id is None and d.status == "clarifying"]
+            if open_seller:
+                return open_seller
+        return []
+
+    async def _finalize_or_update_proposal(
+        self,
+        *,
+        draft: PendingDealDraft,
+        actor_id: int,
+        confidence: float,
+        reason_code: str,
+    ) -> dict[str, Any]:
+        """Create or update the confirm-before-create pending proposal from a complete draft."""
+        assert draft.seller_id is not None and draft.amount is not None
+        if int(draft.buyer_id) == int(draft.seller_id):
+            await self._audit_reason(
+                actor_id,
+                draft.group_chat_id,
+                "clarify_same_party_blocked",
+                confidence,
+                {"draft_id": draft.draft_id},
+            )
             return {
                 "handled": True,
-                "action": "dm_refused",
-                "reply_text": "🚫 Escrow ডিল ও টাকা-পয়সার কথা বটের ইনবক্সে হয় না। অনুগ্রহ করে টেলিগ্রাম গ্রুপে গিয়ে বলুন।",
+                "action": "clarify",
+                "reason_code": "clarify_same_party_blocked",
+                "confidence": confidence,
+                "reply_text": "⚠️ ক্রেতা ও বিক্রেতা একই ব্যক্তি হতে পারবেন না। অনুগ্রহ করে অন্য পক্ষকে `@username` দিয়ে মেনশন করুন অথবা তার মেসেজে **Reply** করুন (আইডি নাম্বার লাগবে না)।",
             }
 
-        # 1. Anonymous admin check (block before any intent action)
-        if is_anonymous_admin_actor(
-            user_id=ctx.sender_id,
-            sender_chat_id=ctx.sender_chat_id,
-            chat_id=ctx.group_chat_id,
-            username=ctx.sender_username,
-        ):
-            # Only warn if the message actually looks like a deal attempt
-            intent_probe = detect_deal_intent(ctx)
-            if intent_probe.is_deal_intent:
-                anon = await self.check_and_warn_anonymous_admin(
-                    chat_id=ctx.group_chat_id,
-                    user_id=ctx.sender_id,
-                    sender_chat_id=ctx.sender_chat_id,
-                    username=ctx.sender_username,
-                    attempted_action="ai_deal_intent",
-                )
-                return {
-                    "handled": True,
-                    "action": "anonymous_blocked",
-                    "anonymous_blocked": True,
-                    "reply_text": anon["warning_text"],
-                }
-            return {"handled": False, "action": "silent", "reply_text": ""}
-
-        intent = detect_deal_intent(ctx)
-        if not intent.is_deal_intent:
-            return {"handled": False, "action": "silent", "confidence": intent.confidence, "reason": intent.reason, "reply_text": ""}
-
-        buyer_id = int(ctx.sender_id)  # safe: anonymous check passed above
-        buyer_tag = format_user_mention(buyer_id, ctx.sender_username, ctx.sender_display_name)
-
-        # 2. Infer Seller (Priority: @mention -> reply_to author -> recent sale post author)
-        seller: ResolvedMember | None = None
-        if intent.mentioned_usernames:
-            resolved, err_msg = await self.resolve_seller_by_username(
-                group_chat_id=ctx.group_chat_id,
-                username=intent.mentioned_usernames[0],
-                buyer_id=buyer_id,
-            )
-            if err_msg:
-                await self._audit_ai(buyer_id, ctx.group_chat_id, "seller_resolution_failed", intent, {"error": err_msg})
-                return {"handled": True, "action": "clarify_seller", "confidence": intent.confidence, "reply_text": err_msg}
-            seller = resolved
-        elif ctx.reply_to_user_id and int(ctx.reply_to_user_id) != buyer_id:
-            seller = ResolvedMember(
-                user_id=int(ctx.reply_to_user_id),
-                username=ctx.reply_to_username,
-                display_name=ctx.reply_to_display_name,
-                is_member=True,
-            )
-        else:
-            # Check recent group messages for an unambiguous recent sale post by another member
-            sale_candidates: list[dict[str, Any]] = []
-            for m in reversed(ctx.recent_messages[-6:]):
-                m_uid = m.get("user_id")
-                m_txt = str(m.get("text") or "")
-                if m_uid and int(m_uid) != buyer_id and (_SALE_POST_RE.search(m_txt) or _extract_amount(m_txt)):
-                    sale_candidates.append(m)
-            unique_sellers = {int(m["user_id"]): m for m in sale_candidates}
-            if len(unique_sellers) == 1:
-                only = next(iter(unique_sellers.values()))
-                seller = ResolvedMember(
-                    user_id=int(only["user_id"]),
-                    username=only.get("username"),
-                    display_name=only.get("display_name"),
-                    is_member=True,
-                )
-                if intent.amount is None:
-                    intent.amount = _extract_amount(str(only.get("text") or ""))
-                if not intent.item_description:
-                    intent.item_description = _extract_item_hint(str(only.get("text") or ""))
-
-        # 3. Ask ONE short clarifying question in Bengali if seller or amount is missing (NEVER ask numeric IDs!)
-        if seller is None:
-            fallback = (
-                f"👋 {buyer_tag}, কার সাথে ডিল করবেন এবং কত টাকার আইটেম? "
-                f"অনুগ্রহ করে বিক্রেতাকে `@username` দিয়ে মেনশন করুন অথবা বিক্রেতার মেসেজে **Reply** করে টাকার পরিমাণ বলুন।"
-            )
-            await self._audit_ai(buyer_id, ctx.group_chat_id, "clarify_seller_needed", intent, {})
-            return {"handled": True, "action": "clarify", "confidence": intent.confidence, "reply_text": fallback}
-
-        if intent.amount is None or intent.amount <= 0:
-            seller_tag = format_user_mention(seller.user_id, seller.username, seller.display_name)
-            fallback = (
-                f"👍 {buyer_tag} ও {seller_tag}-এর ডিল শুরু করতে আইটেমের নাম আর কত টাকা (যেমন: ১৫০০ টাকা) তা একটু বলুন।"
-            )
-            await self._audit_ai(buyer_id, ctx.group_chat_id, "clarify_amount_needed", intent, {"seller_id": seller.user_id})
-            return {"handled": True, "action": "clarify", "confidence": intent.confidence, "reply_text": fallback}
-
-        # 4. Mandatory Scammer Screening BEFORE proposing deal
+        # Mandatory Scammer Screening BEFORE proposing/updating deal
         scam_hits = []
         if self.esc.scammer_checker is not None:
-            b_hits = await self.esc.scammer_checker(telegram_user_id=buyer_id, username=ctx.sender_username)
-            s_hits = await self.esc.scammer_checker(telegram_user_id=seller.user_id, username=seller.username)
+            b_hits = await self.esc.scammer_checker(
+                telegram_user_id=draft.buyer_id, username=draft.buyer_username
+            )
+            s_hits = await self.esc.scammer_checker(
+                telegram_user_id=draft.seller_id, username=draft.seller_username
+            )
             scam_hits = list(b_hits) + list(s_hits)
         if scam_hits:
-            await self._audit_ai(buyer_id, ctx.group_chat_id, "ai_proposal_halted_scammer", intent, {"seller_id": seller.user_id})
+            await self._audit_reason(
+                actor_id,
+                draft.group_chat_id,
+                "ai_proposal_halted_scammer",
+                confidence,
+                {"seller_id": draft.seller_id, "draft_id": draft.draft_id},
+            )
             return {
                 "handled": True,
                 "action": "scammer_halted",
                 "scammer_alert": True,
-                "confidence": intent.confidence,
+                "reason_code": "ai_proposal_halted_scammer",
+                "confidence": confidence,
                 "reply_text": "🚨 স্ক্যামার অ্যালার্ট! এই ডিলের একজন পক্ষ Scammer Registry-তে আছেন। নিরাপত্তার স্বার্থে ডিলটি শুরু করা হলো না।",
             }
 
-        # 5. Compute EXACT fee breakdown from system (AI NEVER invents numbers!)
-        item_desc = intent.item_description or "Escrow Item"
+        item_desc = draft.item_description or "Escrow Item"
         breakdown = compute_fee_breakdown(
-            intent.amount, fee_payer=intent.fee_payer, percent_above_threshold=self.esc.default_fee_percent
+            draft.amount, fee_payer=draft.fee_payer, percent_above_threshold=self.esc.default_fee_percent
         )
-        pid = f"PRP-{secrets.token_hex(2).upper()}"
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=PROPOSAL_TTL_MINUTES)).isoformat()
-        proposal = await self.esc.store.create_pending_proposal(
-            {
-                "id": pid,
-                "group_chat_id": int(ctx.group_chat_id),
-                "buyer_id": buyer_id,
-                "buyer_username": (ctx.sender_username or "").lstrip("@") or None,
-                "seller_id": int(seller.user_id),
-                "seller_username": (seller.username or "").lstrip("@") or None,
-                "item_description": item_desc,
-                "amount": breakdown["amount"],
-                "fee_amount": breakdown["fee_amount"],
-                "fee_payer": breakdown["fee_payer"],
-                "buyer_total_payable": breakdown["buyer_total_payable"],
-                "seller_payout": breakdown["seller_payout"],
-                "status": "pending",
-                "confidence": intent.confidence,
-                "reason": intent.reason,
-                "expires_at": expires_at,
-            }
-        )
 
-        seller_tag = format_user_mention(seller.user_id, seller.username, seller.display_name)
+        is_update = False
+        if draft.proposal_id:
+            existing = await self.esc.store.get_pending_proposal(draft.proposal_id)
+            if existing and existing.get("status") == "pending":
+                is_update = True
+                proposal = await self.esc.store.update_pending_proposal(
+                    draft.proposal_id,
+                    {
+                        "seller_id": int(draft.seller_id),
+                        "seller_username": (draft.seller_username or "").lstrip("@") or None,
+                        "item_description": item_desc,
+                        "amount": breakdown["amount"],
+                        "fee_amount": breakdown["fee_amount"],
+                        "fee_payer": breakdown["fee_payer"],
+                        "buyer_total_payable": breakdown["buyer_total_payable"],
+                        "seller_payout": breakdown["seller_payout"],
+                        "reason": reason_code,
+                        "expires_at": expires_at,
+                    },
+                ) or existing
+                pid = draft.proposal_id
+            else:
+                draft.proposal_id = None
+
+        if not is_update:
+            pid = f"PRP-{secrets.token_hex(2).upper()}"
+            proposal = await self.esc.store.create_pending_proposal(
+                {
+                    "id": pid,
+                    "group_chat_id": int(draft.group_chat_id),
+                    "buyer_id": int(draft.buyer_id),
+                    "buyer_username": (draft.buyer_username or "").lstrip("@") or None,
+                    "seller_id": int(draft.seller_id),
+                    "seller_username": (draft.seller_username or "").lstrip("@") or None,
+                    "item_description": item_desc,
+                    "amount": breakdown["amount"],
+                    "fee_amount": breakdown["fee_amount"],
+                    "fee_payer": breakdown["fee_payer"],
+                    "buyer_total_payable": breakdown["buyer_total_payable"],
+                    "seller_payout": breakdown["seller_payout"],
+                    "status": "pending",
+                    "confidence": confidence,
+                    "reason": reason_code,
+                    "expires_at": expires_at,
+                }
+            )
+            draft.proposal_id = pid
+
+        draft.status = "awaiting_confirm"
+        draft.foreign_currency = None
+        self._save_draft(draft)
+
+        buyer_tag = format_user_mention(draft.buyer_id, draft.buyer_username, draft.buyer_display_name)
+        seller_tag = format_user_mention(draft.seller_id, draft.seller_username, draft.seller_display_name)
         fee_payer_bn = {"buyer": "ক্রেতা", "seller": "বিক্রেতা", "split": "দুজন ভাগাভাগি"}[breakdown["fee_payer"]]
         amt_str = f"{breakdown['amount']:.0f}" if breakdown["amount"].is_integer() else f"{breakdown['amount']:.2f}"
         fee_str = f"{breakdown['fee_amount']:.0f}" if breakdown["fee_amount"].is_integer() else f"{breakdown['fee_amount']:.2f}"
@@ -565,15 +735,16 @@ class EscrowAICoordinator:
             else f"{breakdown['buyer_total_payable']:.2f}"
         )
 
+        header = "🔄 আপডেট করা ডিল কনফার্ম করুন:" if is_update else "🤝 ডিল কনফার্ম করুন:"
         fallback_summary = (
-            f"🤝 ডিল কনফার্ম করুন:\n"
+            f"{header}\n"
             f"ক্রেতা: {buyer_tag} | বিক্রেতা: {seller_tag}\n"
             f"আইটেম: {item_desc}\n"
             f"দাম: {amt_str} টাকা | ফি: {fee_str} টাকা ({fee_payer_bn}) | ক্রেতা দেবেন: {pay_str} টাকা\n"
             f"সব ঠিক থাকলে নিচে 'হ্যাঁ, ডিল শুরু করো' চাপুন।"
         )
         reply_text = await self.compose_ai_reply(
-            event_kind="deal_proposal_confirm",
+            event_kind="deal_proposal_updated" if is_update else "deal_proposal_confirm",
             facts={
                 "buyer": buyer_tag,
                 "seller": seller_tag,
@@ -587,18 +758,21 @@ class EscrowAICoordinator:
             required_tokens=[amt_str, fee_str],
         )
 
-        await self._audit_ai(
-            buyer_id,
-            ctx.group_chat_id,
-            "ai_deal_proposal_created",
-            intent,
-            {"proposal_id": pid, "seller_id": seller.user_id, "amount": breakdown["amount"]},
+        final_code = "clarify_proposal_updated" if is_update else reason_code
+        await self._audit_reason(
+            actor_id,
+            draft.group_chat_id,
+            final_code,
+            confidence,
+            {"proposal_id": pid, "seller_id": draft.seller_id, "amount": breakdown["amount"]},
         )
         return {
             "handled": True,
             "action": "confirm_proposal",
-            "confidence": intent.confidence,
-            "reason": intent.reason,
+            "updated": is_update,
+            "reason_code": final_code,
+            "confidence": confidence,
+            "reason": final_code,
             "proposal": proposal,
             "reply_text": reply_text,
             "buttons": [
@@ -606,6 +780,415 @@ class EscrowAICoordinator:
                 {"text": "না", "callback_data": f"np:esc:prop:cancel:{pid}", "style": "danger"},
             ],
         }
+
+    async def _handle_clarifying_answer(
+        self, ctx: GroupMessageContext, drafts: list[PendingDealDraft]
+    ) -> dict[str, Any] | None:
+        """
+        Process a follow-up answer for an active clarifying draft or awaiting-confirm proposal.
+        NEVER goes silent on any plausible answer from proposer, buyer, or seller!
+        """
+        assert ctx.sender_id is not None
+        sid = int(ctx.sender_id)
+        parsed = parse_clarifying_answer(
+            ctx.text,
+            allow_bare_number=any(d.status == "clarifying" and d.amount is None for d in drafts),
+        )
+        # If not plausible AND not replying to the bot's question, let normal flow handle it (not a clarifying answer)
+        if not parsed.is_plausible and not ctx.reply_to_is_bot:
+            await self._audit_reason(
+                sid,
+                ctx.group_chat_id,
+                "clarify_unmatched_ignored",
+                0.20,
+                {"active_drafts": len(drafts)},
+            )
+            return None
+
+        # Multiple active drafts match -> ask ONE short disambiguating question instead of silence
+        if len(drafts) > 1:
+            choices = []
+            for idx, d in enumerate(drafts[-3:], start=1):
+                s_tag = format_user_mention(d.seller_id, d.seller_username, d.seller_display_name) if d.seller_id else "বিক্রেতা অনির্ধারিত"
+                choices.append(f"{idx}) {d.item_description or 'আইটেম অনির্ধারিত'} ({s_tag})")
+            await self._audit_reason(
+                sid,
+                ctx.group_chat_id,
+                "clarify_disambiguate_multiple",
+                0.80,
+                {"matching_drafts": len(drafts)},
+            )
+            return {
+                "handled": True,
+                "action": "clarify_disambiguate",
+                "reason_code": "clarify_disambiguate_multiple",
+                "confidence": 0.80,
+                "reply_text": (
+                    "🤔 আপনার একাধিক অসম্পূর্ণ ডিল চলছে:\n"
+                    + "\n".join(choices)
+                    + "\nকোন ডিলের জন্য এই তথ্য দিলেন তা বিক্রেতাকে `@username` মেনশন করে বা তার মেসেজে Reply দিয়ে বলুন।"
+                ),
+            }
+
+        draft = drafts[0]
+
+        # If user explicitly answered in a way we couldn't extract any detail from (e.g. replied directly to bot)
+        if not parsed.is_plausible and ctx.reply_to_is_bot:
+            await self._audit_reason(
+                sid,
+                ctx.group_chat_id,
+                "clarify_unparsed_answer",
+                0.50,
+                {"draft_id": draft.draft_id},
+            )
+            return {
+                "handled": True,
+                "action": "clarify",
+                "reason_code": "clarify_unparsed_answer",
+                "confidence": 0.50,
+                "reply_text": (
+                    "ℹ️ আইটেমের নাম আর টাকার পরিমাণ পরিষ্কার বোঝা যায়নি। "
+                    "দয়া করে এভাবে লিখুন — যেমন: `iPhone 20, 12000 টাকা` (টাকায় দাম দেবেন)।"
+                ),
+            }
+
+        # 1. Resolve seller mention if provided
+        if parsed.mentioned_usernames:
+            resolved, err_msg = await self.resolve_seller_by_username(
+                group_chat_id=ctx.group_chat_id,
+                username=parsed.mentioned_usernames[0],
+                buyer_id=draft.buyer_id,
+            )
+            if err_msg:
+                await self._audit_reason(
+                    sid,
+                    ctx.group_chat_id,
+                    "clarify_seller_resolution_failed",
+                    0.85,
+                    {"draft_id": draft.draft_id},
+                )
+                return {
+                    "handled": True,
+                    "action": "clarify_seller",
+                    "reason_code": "clarify_seller_resolution_failed",
+                    "confidence": 0.85,
+                    "reply_text": err_msg,
+                }
+            if resolved is not None:
+                draft.seller_id = int(resolved.user_id)
+                draft.seller_username = resolved.username
+                draft.seller_display_name = resolved.display_name
+
+        # 2. Merge item, fee_payer, BDT amount, or USD foreign currency
+        if parsed.item_description:
+            draft.item_description = parsed.item_description
+        if parsed.fee_payer:
+            draft.fee_payer = parsed.fee_payer
+        if parsed.bdt_amount is not None:
+            draft.amount = parsed.bdt_amount
+            draft.foreign_currency = None
+        elif parsed.foreign_currency is not None:
+            draft.foreign_currency = parsed.foreign_currency
+
+        self._save_draft(draft)
+
+        buyer_tag = format_user_mention(draft.buyer_id, draft.buyer_username, draft.buyer_display_name)
+        seller_tag = (
+            format_user_mention(draft.seller_id, draft.seller_username, draft.seller_display_name)
+            if draft.seller_id is not None
+            else None
+        )
+
+        # 3. Dollar/USD price given without BDT amount -> NEVER invent exchange rate; ask clearly for BDT!
+        if parsed.foreign_currency is not None and parsed.bdt_amount is None:
+            cur_code, cur_val = parsed.foreign_currency
+            cur_str = f"{cur_val:.0f}" if cur_val.is_integer() else f"{cur_val:.2f}"
+            item_part = f" '{draft.item_description}'-এর" if draft.item_description else ""
+            await self._audit_reason(
+                sid,
+                ctx.group_chat_id,
+                "clarify_foreign_currency_bdt_needed",
+                0.92,
+                {"draft_id": draft.draft_id, "currency": cur_code, "foreign_amount": cur_val},
+            )
+            return {
+                "handled": True,
+                "action": "clarify_currency",
+                "reason_code": "clarify_foreign_currency_bdt_needed",
+                "confidence": 0.92,
+                "reply_text": (
+                    f"💵 আপনি{item_part} দাম ${cur_str} ({cur_code}) বলেছেন। "
+                    f"আমাদের Escrow হিসাব ও ফি শুধুমাত্র টাকায় (BDT) হয়, তাই আমরা নিজে থেকে ডলার রেট হিসাব করি না। "
+                    f"অনুগ্রহ করে কত টাকা (BDT)-এ ডিল হবে তা লিখুন (যেমন: ১২০০ টাকা)।"
+                ),
+            }
+
+        # 4. Check still-missing seller or BDT amount
+        if draft.seller_id is None:
+            await self._audit_reason(
+                sid, ctx.group_chat_id, "clarify_still_missing_seller", 0.85, {"draft_id": draft.draft_id}
+            )
+            return {
+                "handled": True,
+                "action": "clarify",
+                "reason_code": "clarify_still_missing_seller",
+                "confidence": 0.85,
+                "reply_text": (
+                    f"👍 {buyer_tag}, তথ্য পেয়েছি। এখন শুধু বিক্রেতাকে `@username` দিয়ে মেনশন করুন "
+                    f"অথবা বিক্রেতার মেসেজে **Reply** করে বলুন (আইডি নাম্বার লাগবে না)।"
+                ),
+            }
+
+        if draft.amount is None or draft.amount <= 0:
+            item_note = f" (আইটেম: {draft.item_description})" if draft.item_description else ""
+            await self._audit_reason(
+                sid, ctx.group_chat_id, "clarify_still_missing_amount", 0.85, {"draft_id": draft.draft_id}
+            )
+            return {
+                "handled": True,
+                "action": "clarify",
+                "reason_code": "clarify_still_missing_amount",
+                "confidence": 0.85,
+                "reply_text": (
+                    f"👍 {buyer_tag} ও {seller_tag}{item_note}: এখন শুধু কত টাকা (BDT) ডিল হবে তা লিখুন (যেমন: ১৫০০ টাকা)।"
+                ),
+            }
+
+        # 5. All details ready -> create or update confirm-before-create card!
+        return await self._finalize_or_update_proposal(
+            draft=draft,
+            actor_id=sid,
+            confidence=0.94,
+            reason_code="clarify_accepted_proposal_created",
+        )
+
+    async def handle_group_message(self, ctx: GroupMessageContext) -> dict[str, Any]:
+        """
+        Main AI-first entry point for natural group messages (non-slash).
+        Returns:
+          {handled, action, reply_text, proposal?, buttons?, scammer_alert?, anonymous_blocked?, reason_code?}
+        """
+        # 0. Group-only invariant
+        if int(ctx.group_chat_id) >= 0:
+            return {
+                "handled": True,
+                "action": "dm_refused",
+                "reason_code": "dm_refused",
+                "reply_text": "🚫 Escrow ডিল ও টাকা-পয়সার কথা বটের ইনবক্সে হয় না। অনুগ্রহ করে টেলিগ্রাম গ্রুপে গিয়ে বলুন।",
+            }
+
+        # 1. Anonymous admin check (blocks BOTH initial deal intent AND clarifying answers!)
+        if is_anonymous_admin_actor(
+            user_id=ctx.sender_id,
+            sender_chat_id=ctx.sender_chat_id,
+            chat_id=ctx.group_chat_id,
+            username=ctx.sender_username,
+        ):
+            intent_probe = detect_deal_intent(ctx)
+            has_active = bool(self._prune_expired_drafts(ctx.group_chat_id))
+            clarify_probe = parse_clarifying_answer(ctx.text, allow_bare_number=has_active)
+            if intent_probe.is_deal_intent or (has_active and (clarify_probe.is_plausible or ctx.reply_to_is_bot)):
+                anon = await self.check_and_warn_anonymous_admin(
+                    chat_id=ctx.group_chat_id,
+                    user_id=ctx.sender_id,
+                    sender_chat_id=ctx.sender_chat_id,
+                    username=ctx.sender_username,
+                    attempted_action="ai_clarify_or_deal_intent",
+                )
+                return {
+                    "handled": True,
+                    "action": "anonymous_blocked",
+                    "anonymous_blocked": True,
+                    "reason_code": "anonymous_admin_blocked",
+                    "reply_text": anon["warning_text"],
+                }
+            return {"handled": False, "action": "silent", "reply_text": ""}
+
+        # 2. Check active pending clarifying drafts / awaiting-confirm proposals FIRST!
+        matching_drafts = self._find_matching_drafts(ctx)
+        if matching_drafts:
+            intent_check = detect_deal_intent(ctx)
+            # Only start a brand-new draft if user explicitly initiates a new deal with a different @mention;
+            # otherwise treat plausible follow-ups (including repeated/changed answers) as clarifying updates!
+            if not (intent_check.is_deal_intent and intent_check.mentioned_usernames):
+                clar_res = await self._handle_clarifying_answer(ctx, matching_drafts)
+                if clar_res is not None:
+                    return clar_res
+
+        # 3. Fresh natural deal intent detection
+        intent = detect_deal_intent(ctx)
+        if not intent.is_deal_intent:
+            return {
+                "handled": False,
+                "action": "silent",
+                "confidence": intent.confidence,
+                "reason": intent.reason,
+                "reply_text": "",
+            }
+
+        buyer_id = int(ctx.sender_id)  # safe: anonymous check passed above
+        buyer_tag = format_user_mention(buyer_id, ctx.sender_username, ctx.sender_display_name)
+
+        # 4. Infer Seller (Priority: @mention -> reply_to non-bot author -> recent sale post author)
+        seller: ResolvedMember | None = None
+        if intent.mentioned_usernames:
+            resolved, err_msg = await self.resolve_seller_by_username(
+                group_chat_id=ctx.group_chat_id,
+                username=intent.mentioned_usernames[0],
+                buyer_id=buyer_id,
+            )
+            if err_msg:
+                await self._audit_ai(buyer_id, ctx.group_chat_id, "seller_resolution_failed", intent, {"error": err_msg})
+                return {
+                    "handled": True,
+                    "action": "clarify_seller",
+                    "reason_code": "seller_resolution_failed",
+                    "confidence": intent.confidence,
+                    "reply_text": err_msg,
+                }
+            seller = resolved
+        elif ctx.reply_to_user_id and not ctx.reply_to_is_bot:
+            if int(ctx.reply_to_user_id) == buyer_id:
+                await self._audit_ai(buyer_id, ctx.group_chat_id, "clarify_same_party_blocked", intent, {})
+                return {
+                    "handled": True,
+                    "action": "clarify",
+                    "reason_code": "clarify_same_party_blocked",
+                    "confidence": intent.confidence,
+                    "reply_text": (
+                        f"⚠️ {buyer_tag}, আপনি নিজের মেসেজেই রিপ্লাই দিয়েছেন — নিজের সাথে নিজে ডিল করা যাবে না। "
+                        f"অনুগ্রহ করে বিক্রেতাকে `@username` দিয়ে মেনশন করুন অথবা বিক্রেতার মেসেজে **Reply** করুন।"
+                    ),
+                }
+            seller = ResolvedMember(
+                user_id=int(ctx.reply_to_user_id),
+                username=ctx.reply_to_username,
+                display_name=ctx.reply_to_display_name,
+                is_member=True,
+            )
+        else:
+            sale_candidates: list[dict[str, Any]] = []
+            for m in reversed(ctx.recent_messages[-6:]):
+                m_uid = m.get("user_id")
+                m_txt = str(m.get("text") or "")
+                if m_uid and int(m_uid) != buyer_id and (
+                    _SALE_POST_RE.search(m_txt) or _extract_amount(m_txt) or _extract_foreign_currency(m_txt)
+                ):
+                    sale_candidates.append(m)
+            unique_sellers = {int(m["user_id"]): m for m in sale_candidates}
+            if len(unique_sellers) == 1:
+                only = next(iter(unique_sellers.values()))
+                seller = ResolvedMember(
+                    user_id=int(only["user_id"]),
+                    username=only.get("username"),
+                    display_name=only.get("display_name"),
+                    is_member=True,
+                )
+                if intent.amount is None:
+                    intent.amount = _extract_amount(str(only.get("text") or ""), allow_labeled_plain_number=True)
+                if intent.foreign_currency is None:
+                    intent.foreign_currency = _extract_foreign_currency(str(only.get("text") or ""))
+                if not intent.item_description:
+                    intent.item_description = _extract_item_hint(str(only.get("text") or ""))
+
+        # Guard: buyer and seller can NEVER be the same numeric user ID
+        if seller is not None and int(seller.user_id) == buyer_id:
+            await self._audit_ai(buyer_id, ctx.group_chat_id, "clarify_same_party_blocked", intent, {})
+            return {
+                "handled": True,
+                "action": "clarify",
+                "reason_code": "clarify_same_party_blocked",
+                "confidence": intent.confidence,
+                "reply_text": (
+                    f"⚠️ {buyer_tag}, ক্রেতা ও বিক্রেতা একই ব্যক্তি হতে পারবেন না। "
+                    f"অনুগ্রহ করে বিক্রেতাকে `@username` দিয়ে মেনশন করুন অথবা বিক্রেতার মেসেজে **Reply** করুন।"
+                ),
+            }
+
+        draft = PendingDealDraft(
+            draft_id=f"DRF-{secrets.token_hex(2).upper()}",
+            group_chat_id=int(ctx.group_chat_id),
+            proposer_id=buyer_id,
+            buyer_id=buyer_id,
+            buyer_username=ctx.sender_username,
+            buyer_display_name=ctx.sender_display_name,
+            seller_id=int(seller.user_id) if seller is not None else None,
+            seller_username=seller.username if seller is not None else None,
+            seller_display_name=seller.display_name if seller is not None else None,
+            item_description=intent.item_description,
+            amount=intent.amount,
+            fee_payer=intent.fee_payer,
+            foreign_currency=intent.foreign_currency,
+            status="clarifying",
+        )
+
+        # 5. If seller, BDT amount, or currency needs clarification -> SAVE DRAFT and ask ONE short Bengali question!
+        if seller is None:
+            self._save_draft(draft)
+            fallback = (
+                f"👋 {buyer_tag}, কার সাথে ডিল করবেন এবং কত টাকার আইটেম? "
+                f"অনুগ্রহ করে বিক্রেতাকে `@username` দিয়ে মেনশন করুন অথবা বিক্রেতার মেসেজে **Reply** করে টাকার পরিমাণ বলুন।"
+            )
+            await self._audit_ai(buyer_id, ctx.group_chat_id, "clarify_seller_needed", intent, {"draft_id": draft.draft_id})
+            return {
+                "handled": True,
+                "action": "clarify",
+                "reason_code": "clarify_seller_needed",
+                "confidence": intent.confidence,
+                "reply_text": fallback,
+            }
+
+        if intent.foreign_currency is not None and intent.amount is None:
+            self._save_draft(draft)
+            cur_code, cur_val = intent.foreign_currency
+            cur_str = f"{cur_val:.0f}" if cur_val.is_integer() else f"{cur_val:.2f}"
+            item_part = f" '{draft.item_description}'-এর" if draft.item_description else ""
+            await self._audit_ai(
+                buyer_id,
+                ctx.group_chat_id,
+                "clarify_foreign_currency_bdt_needed",
+                intent,
+                {"draft_id": draft.draft_id, "currency": cur_code, "foreign_amount": cur_val},
+            )
+            return {
+                "handled": True,
+                "action": "clarify_currency",
+                "reason_code": "clarify_foreign_currency_bdt_needed",
+                "confidence": intent.confidence,
+                "reply_text": (
+                    f"💵 আপনি{item_part} দাম ${cur_str} ({cur_code}) বলেছেন। "
+                    f"আমাদের Escrow হিসাব টাকায় (BDT) হয়, তাই অনুগ্রহ করে কত টাকা (BDT)-এ ডিল হবে তা লিখুন (যেমন: ১২০০ টাকা)।"
+                ),
+            }
+
+        if intent.amount is None or intent.amount <= 0:
+            self._save_draft(draft)
+            seller_tag = format_user_mention(seller.user_id, seller.username, seller.display_name)
+            fallback = (
+                f"👍 {buyer_tag} ও {seller_tag}-এর ডিল শুরু করতে আইটেমের নাম আর কত টাকা (যেমন: ১৫০০ টাকা) তা একটু বলুন।"
+            )
+            await self._audit_ai(
+                buyer_id,
+                ctx.group_chat_id,
+                "clarify_amount_needed",
+                intent,
+                {"seller_id": seller.user_id, "draft_id": draft.draft_id},
+            )
+            return {
+                "handled": True,
+                "action": "clarify",
+                "reason_code": "clarify_amount_needed",
+                "confidence": intent.confidence,
+                "reply_text": fallback,
+            }
+
+        # 6. All details present immediately -> create confirm-before-create proposal!
+        return await self._finalize_or_update_proposal(
+            draft=draft,
+            actor_id=buyer_id,
+            confidence=intent.confidence,
+            reason_code="ai_deal_proposal_created",
+        )
 
     async def confirm_proposal(self, *, proposal_id: str, actor_id: int) -> dict[str, Any]:
         """Confirm a pending AI proposal -> creates the real Escrow deal in group (actor must be buyer!)."""
@@ -629,12 +1212,14 @@ class EscrowAICoordinator:
         )
         if not res.get("ok"):
             await self.esc.store.update_pending_proposal(prop["id"], {"status": "cancelled"})
+            self._remove_draft_by_proposal(int(prop["group_chat_id"]), prop["id"])
             return res
 
         deal = res["deal"]
         await self.esc.store.update_pending_proposal(
             prop["id"], {"status": "confirmed", "created_deal_id": deal["id"]}
         )
+        self._remove_draft_by_proposal(int(prop["group_chat_id"]), prop["id"])
         return res
 
     async def cancel_proposal(self, *, proposal_id: str, actor_id: int) -> dict[str, Any]:
@@ -647,7 +1232,42 @@ class EscrowAICoordinator:
         if int(actor_id) not in (int(prop["buyer_id"]), int(prop["seller_id"])) and not self.esc.is_owner(actor_id):
             raise EscrowPermissionError("শুধুমাত্র এই ডিলের ক্রেতা বা বিক্রেতা প্রস্তাবটি বাতিল করতে পারবেন।")
         updated = await self.esc.store.update_pending_proposal(prop["id"], {"status": "cancelled"})
+        self._remove_draft_by_proposal(int(prop["group_chat_id"]), prop["id"])
         return {"ok": True, "proposal": updated}
+
+    async def _audit_reason(
+        self,
+        actor_id: int,
+        group_chat_id: int,
+        reason_code: str,
+        confidence: float,
+        extra: dict[str, Any],
+    ) -> None:
+        logger.info(
+            "[ESCROW_AI] group=%s actor=%s reason_code=%s conf=%.2f extra=%s",
+            group_chat_id,
+            actor_id,
+            reason_code,
+            confidence,
+            extra,
+        )
+        try:
+            await self.esc.store.create_audit_log(
+                {
+                    "actor_user_id": int(actor_id),
+                    "actor_role": "participant",
+                    "action": reason_code,
+                    "entity_type": "group_message",
+                    "entity_id": str(group_chat_id),
+                    "details": {
+                        "reason_code": reason_code,
+                        "confidence": confidence,
+                        **extra,
+                    },
+                }
+            )
+        except Exception as exc:
+            logger.debug("AI audit log skipped: %s", exc)
 
     async def _audit_ai(
         self,
@@ -657,20 +1277,10 @@ class EscrowAICoordinator:
         intent: IntentAnalysis,
         extra: dict[str, Any],
     ) -> None:
-        try:
-            await self.esc.store.create_audit_log(
-                {
-                    "actor_user_id": int(actor_id),
-                    "actor_role": "buyer",
-                    "action": action,
-                    "entity_type": "group_message",
-                    "entity_id": str(group_chat_id),
-                    "details": {
-                        "confidence": intent.confidence,
-                        "reason": intent.reason,
-                        **extra,
-                    },
-                }
-            )
-        except Exception as exc:
-            logger.debug("AI audit log skipped: %s", exc)
+        await self._audit_reason(
+            actor_id,
+            group_chat_id,
+            action,
+            intent.confidence,
+            {"intent_reason": intent.reason, **extra},
+        )
